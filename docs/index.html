@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>OpsHub · 数据库、SSH 和 Docker 桌面运维工作台</title>
+    <meta
+      name="description"
+      content="按项目管理数据库、SSH 服务器与 Docker 容器，在一个桌面工作台查询数据、查看日志、监控主机和回溯故障。支持 macOS Apple Silicon 和 Windows x64。"
+    />
+    <meta name="theme-color" content="#fafcff" />
+    <link rel="canonical" href="https://jinlei1987.github.io/OpsHub/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="OpsHub · 一个工作台，管好整个项目" />
+    <meta
+      property="og:description"
+      content="按项目管理数据库、SSH 和 Docker。查看实际界面，下载 macOS 或 Windows 桌面版。"
+    />
+    <meta property="og:url" content="https://jinlei1987.github.io/OpsHub/" />
+    <meta
+      property="og:image"
+      content="https://jinlei1987.github.io/OpsHub/screenshots/opshub-server.png"
+    />
+    <meta property="og:image:alt" content="OpsHub 的 SSH 终端与主机监控界面" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="site/opshub.svg" />
+    <link rel="stylesheet" href="site/style.css" />
+    <script defer src="site/preview.js"></script>
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+      <symbol id="github" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.23c-3.34.72-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.31-.54-1.52.12-3.17 0 0 1.01-.33 3.3 1.23a11.47 11.47 0 0 1 6 0c2.29-1.56 3.3-1.23 3.3-1.23.66 1.65.25 2.86.12 3.17.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.37.82 1.1.82 2.23v3.29c0 .32.21.7.83.58A12 12 0 0 0 12 .5Z"
+        />
+      </symbol>
+      <symbol id="arrow" viewBox="0 0 24 24">
+        <path d="M4 12h16m-7-7 7 7-7 7" />
+      </symbol>
+      <symbol id="download" viewBox="0 0 24 24">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" />
+      </symbol>
+      <symbol id="apple" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          d="M17 1c.12 1.37-.52 2.8-1.39 3.8-.87 1.03-2.33 1.84-3.73 1.73-.15-1.34.51-2.8 1.35-3.72A5.5 5.5 0 0 1 17 1Zm3.94 7.79c-.13.08-2.8 1.6-2.76 4.72.04 3.72 3.29 4.97 3.33 4.99-.03.09-.52 1.8-1.71 3.56-1.03 1.48-2.1 2.94-3.76 2.94-1.65 0-2.13-.94-4.03-.94-1.91 0-2.48.91-4.04.97-1.61.06-2.85-1.58-3.89-3.06-2.11-3.05-3.73-8.6-1.55-12.38A6.02 6.02 0 0 1 7.6 6.52c1.58-.03 3.07 1.04 4.04 1.04.98 0 2.82-1.29 4.75-1.1 1 .04 3.03.4 4.55 2.33Z"
+          transform="scale(.92)"
+        />
+      </symbol>
+      <symbol id="win" viewBox="0 0 24 24">
+        <path
+          fill="currentColor"
+          stroke="none"
+          d="M2 4.3 10.2 3v8.3H2zm9.6-1.5L22 1.2v10.1H11.6zm0 9.9H22v10.1l-10.4-1.6zM2 12.7h8.2V21L2 19.7z"
+        />
+      </symbol>
+      <symbol id="db" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="5" rx="8" ry="3" />
+        <path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0" />
+      </symbol>
+      <symbol id="ssh" viewBox="0 0 24 24">
+        <rect x="2" y="3" width="20" height="18" rx="3" />
+        <path d="m6 8 4 4-4 4m7 0h4" />
+      </symbol>
+      <symbol id="box" viewBox="0 0 24 24">
+        <path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10m-4.5-17.5 9 5" />
+      </symbol>
+      <symbol id="chart" viewBox="0 0 24 24">
+        <path d="M2 12h4l4-9 4 18 4-9h4" />
+      </symbol>
+      <symbol id="expand" viewBox="0 0 24 24">
+        <path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6" />
+      </symbol>
+    </svg>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="./"
+          ><img src="site/opshub.svg" alt="" />OpsHub</a
+        >
+        <nav aria-label="主导航">
+          <a href="#preview">产品预览</a><a href="#features">核心功能</a>
+          <a href="https://github.com/jinlei1987/OpsHub/blob/main/docs/guide.md"
+            >使用指南</a
+          ><a href="#faq">常见问题</a>
+        </nav>
+        <a
+          class="github"
+          href="https://github.com/jinlei1987/OpsHub"
+          aria-label="GitHub 仓库"
+          ><svg><use href="#github" /></svg><span>GitHub</span></a
+        >
+        <a class="get" href="#download"
+          ><svg><use href="#download" /></svg>下载</a
+        >
+      </div>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="title">
+        <div class="sky" aria-hidden="true">
+          <svg viewBox="0 0 1600 600" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="sea">
+                <stop stop-color="#44cafb" />
+                <stop offset=".24" stop-color="#526cff" />
+                <stop offset=".48" stop-color="#578fff" />
+                <stop offset=".75" stop-color="#40d8e8" />
+                <stop offset="1" stop-color="#5285ff" />
+              </linearGradient>
+            </defs>
+            <g id="waves" fill="none" stroke="url(#sea)"></g>
+          </svg>
+        </div>
+        <div class="wrap intro">
+          <a
+            class="release"
+            href="https://github.com/jinlei1987/OpsHub/releases/tag/v0.9.0"
+            ><b>v0.9.0</b>正式版已发布<svg><use href="#arrow" /></svg
+          ></a>
+          <h1 id="title">
+            一个工作台<span class="comma">，</span
+            ><span class="gradient">管好整个项目</span>
+          </h1>
+          <p>
+            集中管理数据库、SSH 服务器和 Docker 容器。<br
+              class="mobile"
+            />查数据、看日志、排查故障，都在 OpsHub。
+          </p>
+          <div class="platforms" id="download">
+            <a
+              class="mac"
+              href="https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-macOS-arm64.dmg"
+              ><svg><use href="#apple" /></svg>下载 macOS 版<small
+                >macOS 13+ · Apple Silicon</small
+              ></a
+            >
+            <a
+              class="win"
+              href="https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-Windows-x64-setup.exe"
+              ><svg><use href="#win" /></svg>下载 Windows 版<small
+                >Windows x64 · EXE</small
+              ></a
+            >
+          </div>
+        </div>
+        <div id="preview" class="wrap">
+          <div class="tabs" role="group" aria-label="切换工作台截图">
+            <a
+              data-view="database"
+              href="screenshots/opshub-database.png"
+              data-alt="零售示例库的订单 SQL 与查询结果"
+              ><svg><use href="#db" /></svg>数据库</a
+            >
+            <a
+              data-view="server"
+              href="screenshots/opshub-server.png"
+              data-alt="SSH 终端、主机监控和进程列表"
+              class="selected"
+              ><svg><use href="#ssh" /></svg>SSH<span>&nbsp;服务器</span></a
+            >
+            <a
+              data-view="docker"
+              href="screenshots/opshub-docker.png"
+              data-alt="Docker 容器分组、端口和挂载详情"
+              ><svg><use href="#box" /></svg>Docker</a
+            >
+            <a
+              data-view="monitor"
+              href="screenshots/opshub-monitor.png"
+              data-alt="项目监控历史中的主机资源趋势"
+              ><svg><use href="#chart" /></svg><span>项目</span>监控</a
+            >
+          </div>
+          <figure>
+            <a
+              class="screen"
+              href="screenshots/opshub-server.png"
+              aria-label="放大当前截图"
+            >
+              <img
+                src="screenshots/opshub-server.png"
+                alt="SSH 终端、主机监控和进程列表"
+                width="2880"
+                height="1800"
+                fetchpriority="high"
+              />
+              <i
+                ><svg><use href="#expand" /></svg
+              ></i>
+            </a>
+            <figcaption>
+              OpsHub v0.9.0 实际界面截图 · 内置示例库与模拟服务数据<span>
+                · 点击放大</span
+              >
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section id="features" class="wrap section">
+        <h2>从发现异常到定位问题</h2>
+        <p>例如，订单接口变慢了。切换标签，沿着同一个项目逐步排查。</p>
+        <div class="steps">
+          <article>
+            <svg><use href="#chart" /></svg>
+            <h3>从监控确定时间</h3>
+            <p>
+              在故障时间线里找到首次异常，对照网站响应时间和发布记录，缩小排查范围。
+            </p>
+            <a href="#preview" data-show="monitor">查看项目监控</a>
+          </article>
+          <article>
+            <svg><use href="#box" /></svg>
+            <h3>找到对应容器</h3>
+            <p>
+              按 Compose
+              分组找到订单服务，查看端口、挂载和健康状态，再按时间筛选日志。
+            </p>
+            <a href="#preview" data-show="docker">查看 Docker</a>
+          </article>
+          <article>
+            <svg><use href="#ssh" /></svg>
+            <h3>检查主机负载</h3>
+            <p>
+              在终端下方查看
+              CPU、内存和网络趋势。最多同时打开四个窗格，对比多台服务器。
+            </p>
+            <a href="#preview" data-show="server">查看 SSH 终端</a>
+          </article>
+          <article>
+            <svg><use href="#db" /></svg>
+            <h3>核对数据库状态</h3>
+            <p>
+              在 MySQL 或 PostgreSQL
+              中检查长事务、锁等待和复制状态，再回到查询页核对订单。
+            </p>
+            <a href="#preview" data-show="database">查看数据库</a>
+          </article>
+        </div>
+      </section>
+      <section class="local">
+        <div class="wrap">
+          <div>
+            <h2>在自己的电脑上开始</h2>
+            <p>
+              无需部署 OpsHub 服务端。打开「零售示例」，离线就能运行第一条查询。
+            </p>
+            <a
+              href="https://github.com/jinlei1987/OpsHub/blob/main/docs/guide.md#安装与首次使用"
+              >阅读上手指南 <svg><use href="#arrow" /></svg
+            ></a>
+          </div>
+          <ul>
+            <li>
+              <strong>按项目和环境整理资源</strong
+              >本地、测试和生产分组展示，连接前先看清目标。
+            </li>
+            <li>
+              <strong>用项目密码管理登录凭据</strong
+              >已记住的密码在本机加密保存，解锁后可复用，手动锁定或退出后需重新解锁。
+            </li>
+            <li>
+              <strong>关键变更先核对</strong>表数据修改、Compose
+              更新等操作提供预览和确认。SSH 终端命令直接执行。
+            </li>
+          </ul>
+        </div>
+      </section>
+      <section class="wrap section faq" id="faq">
+        <h2>常见问题</h2>
+        <details>
+          <summary>安装后还要单独装 Java 或数据库吗？</summary>
+          <p>
+            安装包内含 Java 17 和 PostgreSQL 驱动，Redis、MongoDB
+            可直接连接。内置 SQLite 示例无需数据库服务。连接
+            MySQL、达梦、人大金仓等数据库时，请在「新建连接 → 驱动版本 →
+            管理」导入有权使用的 JDBC 驱动。<a
+              href="https://github.com/jinlei1987/OpsHub/blob/main/docs/guide.md#编辑连接和管理驱动"
+              >查看驱动设置</a
+            >
+          </p>
+        </details>
+        <details>
+          <summary>管理远程 Docker，电脑上也要装 Docker 吗？</summary>
+          <p>
+            通过 SSH 添加远程引擎时，只需目标主机安装 Docker
+            CLI，并允许该账号访问引擎。先在「服务器」添加主机并核验指纹，再到「Docker」选择该主机。管理本机容器才需要本机的
+            Docker CLI 和引擎。
+          </p>
+        </details>
+        <details>
+          <summary>关掉 OpsHub 还会继续巡检吗？</summary>
+          <p>
+            不会。先在项目概览中解锁并勾选目标，SSH
+            需要在线会话。切换或锁定项目、退出应用会停止巡检。历史在本机加密保存，最长可回看
+            7 天，记录达到容量上限时会提前清理。
+          </p>
+        </details>
+        <details>
+          <summary>如何校验安装包？升级时怎样保留原有连接？</summary>
+          <p>
+            Mac 版使用临时签名，未经 Apple 公证。Windows 安装包未签名。请从
+            <a href="https://github.com/jinlei1987/OpsHub/releases/tag/v0.9.0"
+              >GitHub Releases</a
+            >
+            下载并核对
+            <a
+              href="https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/SHA256SUMS.txt"
+              >SHA-256</a
+            >。升级前备份工作区、另存驱动和私钥，完全退出旧版后覆盖安装，保留原应用数据目录。<a
+              href="https://github.com/jinlei1987/OpsHub/blob/main/docs/guide.md#升级与回退"
+              >查看升级与回退步骤</a
+            >
+          </p>
+        </details>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap bar">
+        <a class="brand" href="./"
+          ><img src="site/opshub.svg" alt="" />OpsHub</a
+        >
+        <a href="https://github.com/jinlei1987/OpsHub/blob/main/docs/guide.md"
+          >使用指南</a
+        ><a href="https://github.com/jinlei1987/OpsHub/releases/tag/v0.9.0"
+          >版本说明</a
+        >
+        <a href="https://github.com/jinlei1987/OpsHub/issues">反馈问题</a
+        ><a href="https://github.com/jinlei1987/OpsHub#投币支持">投币支持</a>
+      </div>
+    </footer>
+    <dialog aria-label="全屏截图">
+      <div class="viewer">
+        <img alt="" />
+        <div>
+          <button aria-label="上一张">←</button><span aria-live="polite"></span
+          ><button aria-label="下一张">→</button>
+          <a target="_blank" rel="noopener" href="screenshots/opshub-server.png"
+            >查看原图</a
+          >
+          <button aria-label="关闭" autofocus>×</button>
+        </div>
+      </div>
+    </dialog>
+  </body>
+</html>
