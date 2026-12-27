@@ -53,7 +53,7 @@ jobs:
           retention-days: 7
   ui:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -66,5 +66,5 @@ jobs:
       - run: npm install -g pnpm@11.2.2
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm exec playwright install chromium
+      - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:ui --workers=2

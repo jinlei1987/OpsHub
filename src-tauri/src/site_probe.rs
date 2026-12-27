@@ -58,15 +58,18 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn local_redirect_does_not_forward_or_return_body() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut method = [0; 4];
-            socket.read_exact(&mut method).await.unwrap();
-            assert_eq!(&method, b"GET ");
+            // Windows 关闭仍有未读数据的套接字时可能发送 RST，先消费完整的 GET 请求头。
+            let mut request = BufReader::new((&mut socket).take(8192)).lines();
+            let first = request.next_line().await.unwrap().unwrap();
+            assert!(first.starts_with("GET /health HTTP/"));
+            while !request.next_line().await.unwrap().unwrap().is_empty() {}
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate").await.unwrap();
+            socket.shutdown().await.unwrap();
         });
         let data = measure(endpoint(&format!("http://{address}/health")).unwrap())
             .await
