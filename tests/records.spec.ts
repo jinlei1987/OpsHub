@@ -30,6 +30,50 @@ test.beforeEach(async ({ page }) => {
             };
           if (cmd === "execute" && args.action === "catalog")
             return { objects: ["test_products"], views: [] };
+          if (cmd === "execute" && args.action === "relations")
+            return {
+              rows: [
+                [
+                  "demo",
+                  "test_products",
+                  "quantity",
+                  "demo",
+                  "stock",
+                  "id",
+                  "fk",
+                ],
+              ],
+            };
+          if (cmd === "execute" && args.action === "directory")
+            return {
+              rows: [
+                [
+                  "demo",
+                  "test_products",
+                  "BASE TABLE",
+                  "",
+                  "name",
+                  "varchar",
+                  "YES",
+                  "",
+                ],
+              ],
+            };
+          if (cmd === "execute" && args.action === "import_check")
+            return {
+              columns: ["id", "name", "note", "quantity"],
+              indices: [0],
+              rows: [["41", "红茶", null, "20"]],
+              versions: ["a".repeat(64)],
+            };
+          if (cmd === "export_xlsx") {
+            calls.push(args.sheets);
+            return true;
+          }
+          if (cmd === "execute" && args.action === "programs")
+            return JSON.parse(args.text).id
+              ? { ddl: "CREATE FUNCTION test_fn() RETURNS int RETURN 1" }
+              : { rows: [["1", "test_fn()"]] };
           if (cmd === "execute") {
             const sorted =
               args.action === "browse" &&
@@ -80,10 +124,13 @@ test.beforeEach(async ({ page }) => {
             calls.push(JSON.parse(JSON.stringify(args.change)));
             return {
               token: "one",
+              old: ["红茶"],
               sql:
                 args.change.kind === "insert"
                   ? "INSERT INTO test_products (name, note, quantity) VALUES (?, ?, ?)"
-                  : "DELETE FROM test_products WHERE id = ?",
+                  : args.change.kind === "batch"
+                    ? "UPDATE test_products SET name=? WHERE id=?"
+                    : "DELETE FROM test_products WHERE id = ?",
             };
           }
           if (cmd === "edit_apply") {
@@ -237,16 +284,14 @@ test("导入校验行号，映射 CSV 引号和 NULL，只生成草稿", async (
 });
 test("文件导入 101 行分两批预览，各批独立确认", async ({ page }) => {
   await page.locator(".resultbar").getByText("导入", { exact: true }).click();
-  await page
-    .locator(".import input[type=file]")
-    .setInputFiles({
-      name: "rows.csv",
-      mimeType: "text/csv",
-      buffer: Buffer.from(
-        "name,quantity\n" +
-          Array.from({ length: 101 }, (_, i) => "r" + i + ",1").join("\n"),
-      ),
-    });
+  await page.locator(".import input[type=file]").setInputFiles({
+    name: "rows.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from(
+      "name,quantity\n" +
+        Array.from({ length: 101 }, (_, i) => "r" + i + ",1").join("\n"),
+    ),
+  });
   await page.getByText("检查新增草稿").click();
   const modal = page.locator(".ant-modal:visible");
   await expect(modal).toContainText("剩余 2 批");
@@ -256,4 +301,94 @@ test("文件导入 101 行分两批预览，各批独立确认", async ({ page }
   await expect(modal).toContainText("已提交 100 / 101");
   await expect(modal.getByLabel("name 1", { exact: true })).toHaveValue("r100");
   await modal.getByText("放弃草稿").click();
+});
+
+test("主键冲突默认停止，改为更新后先预览旧行再确认新增", async ({ page }) => {
+  await page.locator(".resultbar").getByText("导入", { exact: true }).click();
+  const form = page.locator(".import");
+  await form.locator("input[type=file]").setInputFiles({
+    name: "keys.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("id,name,quantity\n41,茶,20\n81,冰茶,10"),
+  });
+  await page.getByText("检查主键冲突").click();
+  await expect(form).toContainText("发现重复");
+  await form.locator("label .ant-select").click();
+  await page.getByText("更新映射字段", { exact: true }).click();
+  await page.getByText("检查主键冲突").click();
+  await expect(form).toContainText("修改 1 行");
+  await page.getByText("检查导入草稿").click();
+  const modal = page.locator(".ant-modal:visible");
+  await modal.getByText("预览 SQL").click();
+  await expect(modal).toContainText("UPDATE test_products");
+  expect(
+    await page.evaluate(() => (window as any).calls[0].cells[0].keys),
+  ).toEqual({ id: "41" });
+  await modal.getByPlaceholder("当前连接密码").fill("fake");
+  await modal.getByText("验证密码并整批提交").click();
+  await expect(modal.getByLabel("name 1", { exact: true })).toHaveValue("冰茶");
+});
+test("导出 Excel 使用已显示的行，函数目录可查看定义", async ({ page }) => {
+  await page.getByTitle("导出 Excel").click();
+  await page.getByText("选择新文件").click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).calls[0]?.[0].rows.length))
+    .toBe(2);
+  await page.locator(".branch").filter({ hasText: "函数" }).first().click();
+  await page.getByTitle("test_fn()").click();
+  await expect(page.locator(".program-body")).toContainText("CREATE FUNCTION");
+});
+test("跳过已有主键，仅把未匹配的行送入新增草稿", async ({ page }) => {
+  await page.locator(".resultbar").getByText("导入", { exact: true }).click();
+  const form = page.locator(".import");
+  await form.locator("input[type=file]").setInputFiles({
+    name: "keys.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("id,name,quantity\n41,茶,20\n81,冰茶,10"),
+  });
+  await form.locator("label .ant-select").click();
+  await page.getByText("跳过已有行", { exact: true }).click();
+  await page.getByText("检查主键冲突").click();
+  await expect(form).toContainText("修改 0 行");
+  await page.getByText("检查导入草稿").click();
+  const modal = page.locator(".ant-modal:visible");
+  await expect(modal.getByLabel("name 1", { exact: true })).toHaveValue("冰茶");
+  await expect(modal.getByLabel("name 2", { exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).calls)).toEqual([]);
+});
+
+test("批量编辑撤销和重做保留空值语义", async ({ page }) => {
+  await page.locator(".resultbar").getByText("新增", { exact: true }).click();
+  const box = page.getByRole("dialog");
+  const field = box.getByLabel("name 1", { exact: true });
+  await field.fill("sample");
+  await field.press("ControlOrMeta+z");
+  await expect(field).toHaveValue("");
+  await field.press("ControlOrMeta+Shift+z");
+  await expect(field).toHaveValue("sample");
+});
+test("单列外键从关联表选择并回填", async ({ page }) => {
+  await page
+    .locator(".cell-value")
+    .filter({ hasText: "20" })
+    .first()
+    .dblclick();
+  await page.getByText("从关联表选择").click();
+  await page.getByText("填入 id", { exact: true }).first().click();
+  await expect(page.getByPlaceholder("新值", { exact: true })).toHaveValue(
+    "41",
+  );
+});
+test("指定库实际内容搜索", async ({ page }) => {
+  await page.getByText("数据库工具", { exact: true }).click();
+  await page.getByText("内容搜索", { exact: true }).click();
+  await page.getByText("读取表目录").click();
+  await page.locator(".search-panel .ant-select").click();
+  await page
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "test_products" })
+    .click();
+  await page.getByPlaceholder("搜索字段内容").fill("红茶");
+  await page.getByText("搜索内容", { exact: true }).click();
+  await expect(page.locator(".search-panel")).toContainText("红茶");
 });

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { mask } from "../../api/privacy";
 import { computed, onBeforeUnmount, ref, useId, watch } from "vue";
 import {
   ArrowDown,
@@ -12,26 +13,20 @@ import {
 } from "lucide-vue-next";
 import { api } from "../../api/client";
 
-defineEmits<{ manage: [] }>();
+defineEmits<{ manage: []; analyze: [path: string] }>();
 const props = defineProps<{ session: string; visible: boolean }>();
 const INTERVAL = 3000;
 const HISTORY = 30;
 const id = useId();
-type Reading = number | undefined;
-type Point = {
-  cpu: Reading;
-  memory: Reading;
-  disk: Reading;
-  rx: Reading;
-  tx: Reading;
-};
-type Counters = {
-  total: number;
-  idle: number;
-  rx: number;
-  tx: number;
-  at: number;
-};
+import {
+  ratio,
+  format,
+  rateLabel,
+  readSample,
+  type Point,
+  type Reading,
+  type Counters,
+} from "./host-sample";
 const load = ref(""),
   mounts = ref<string[][]>([]),
   devices = ref<string[][]>([]),
@@ -48,20 +43,6 @@ let previous: Counters | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let revision = 0;
 
-function ratio(used: number, total: number): Reading {
-  if (
-    !Number.isFinite(used) ||
-    !Number.isFinite(total) ||
-    total <= 0 ||
-    used < 0 ||
-    used > total
-  )
-    return;
-  return Math.round((1000 * used) / total) / 10;
-}
-function format(n: number) {
-  return String(Number(n.toFixed(n < 10 ? 2 : 1)));
-}
 // /proc/meminfo 和 df -Pk 都按 KiB 返回，两端容量使用相同单位。
 function capacity(used: number, total: number) {
   if (ratio(used, total) === undefined) return "容量不可用";
@@ -75,59 +56,32 @@ function capacity(used: number, total: number) {
     ["KiB", "MiB", "GiB", "TiB"][level]
   );
 }
-function speed(bytes: Reading) {
-  if (bytes === undefined) return history.value.length < 2 ? "采样中" : "—";
-  const level =
-    bytes < 1024
-      ? 0
-      : Math.min(3, Math.floor(Math.log(bytes) / Math.log(1024)));
-  return (
-    format(bytes / 1024 ** level) +
-    " " +
-    ["B/s", "KiB/s", "MiB/s", "GiB/s"][level]
-  );
+function speed(value: Reading) {
+  return rateLabel(value, history.value.length < 2);
 }
 function consume(text: string) {
-  const lines = text.trim().split("\n");
-  const sample = (key: string) =>
-    lines
-      .find((line) => line.startsWith(key + " "))
-      ?.trim()
-      .split(/\s+/)
-      .slice(1)
-      .map(Number) ?? [];
-  const [total, idle] = sample("cpu"),
-    [ram, available] = sample("mem"),
-    [size, used] = sample("disk"),
-    [rx, tx] = sample("net");
-  const at = performance.now();
-  // CPU 和流量必须通过两次有效的累计值计算，断点、计数器回退均不补零。
   const prev = previous;
-  const rate = (value: number, key: "rx" | "tx"): Reading => {
-    if (!prev || at <= prev.at || value < prev[key]) return;
-    const bytes = ((value - prev[key]) * 1000) / (at - prev.at);
-    return Number.isFinite(bytes) ? bytes : undefined;
-  };
-  const cpu =
-    prev && idle >= prev.idle
-      ? ratio(total - prev.total - (idle - prev.idle), total - prev.total)
-      : undefined;
+  const {
+    lines,
+    ram,
+    available,
+    used,
+    size,
+    counters,
+    point,
+    load: average,
+  } = readSample(text, previous);
+  const { at } = counters;
   memory.value = capacity(ram - available, ram);
   disk.value = capacity(used, size);
-  history.value = [
-    ...history.value.slice(1 - HISTORY),
-    {
-      cpu,
-      memory: ratio(ram - available, ram),
-      disk: ratio(used, size),
-      rx: rate(rx, "rx"),
-      tx: rate(tx, "tx"),
-    },
-  ];
-  load.value = sample("load").join(" / ");
+  history.value = [...history.value.slice(1 - HISTORY), point];
+  load.value = average;
   mounts.value = lines
     .filter((l) => l.startsWith("mount "))
-    .map((l) => l.split(" ").slice(1));
+    .flatMap((l) => {
+      const m = /^mount (\d+) (\d+) (\/.*)$/.exec(l);
+      return m ? [m.slice(1)] : [];
+    });
   const next = new Map<string, number[]>();
   devices.value = lines
     .filter((l) => l.startsWith("io "))
@@ -142,7 +96,7 @@ function consume(text: string) {
       return [name, throughput(+read, 0), throughput(+write, 1)];
     });
   sectors = next;
-  previous = { total, idle, rx, tx, at };
+  previous = counters;
   rows.value = lines
     .map((line) => line.trim().match(/^(\d+)\s+([\d.-]+)\s+([\d.-]+)\s+(.+)$/))
     .filter((match): match is RegExpMatchArray => !!match)
@@ -295,6 +249,7 @@ onBeforeUnmount(stop);
       ><button :class="{ chosen: storage }" @click="storage = true">
         磁盘 I/O
       </button>
+      <button @click="$emit('analyze', '/')">空间分析</button>
       <button @click="$emit('manage')">进程管理</button>
       <small v-if="load" title="最近 1、5、15 分钟">负载 {{ load }}</small>
       <span class="spacer" />
@@ -392,7 +347,15 @@ onBeforeUnmount(stop);
           </thead>
           <tbody>
             <tr v-for="m in mounts" :key="m[2]">
-              <td>{{ m[2] }}</td>
+              <td>
+                <button
+                  :title="'分析 ' + mask(m[2])"
+                  :disabled="mask(m[2]) !== m[2]"
+                  @click="$emit('analyze', m[2])"
+                >
+                  {{ mask(m[2]) }}
+                </button>
+              </td>
               <td>{{ capacity(+m[1], +m[0]) }}</td>
               <td>{{ ratio(+m[1], +m[0]) ?? "—" }}%</td>
             </tr>

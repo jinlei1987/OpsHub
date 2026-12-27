@@ -26,32 +26,7 @@ redis.call('SET',KEYS[1],ARGV[3],'XX','PXAT',ARGV[4])
 end
 return 1
 "#;
-pub(crate) fn safe(s: &str) -> bool {
-    let lower = s.to_lowercase();
-    ![
-        "pass",
-        "secret",
-        "credential",
-        "apikey",
-        "api_key",
-        "privatekey",
-        "private_key",
-        "auth",
-        "密文",
-        "token",
-        "密钥",
-        "密码",
-        "身份证",
-        "手机",
-        "****",
-    ]
-    .iter()
-    .any(|v| lower.contains(v))
-        && !s
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|v| v.len() >= 11)
-        && !s.contains('\0')
-}
+use crate::privacy::safe_text as safe;
 type Entry = (String, i64, i64, i64, Vec<u8>);
 async fn read(conn: &mut MultiplexedConnection, key: &str) -> Result<Entry> {
     redis::cmd("EVAL")
@@ -67,11 +42,12 @@ async fn read(conn: &mut MultiplexedConnection, key: &str) -> Result<Entry> {
 const CONTENT: &str = r#"
 local k=KEYS[1]
 local t=redis.call('TYPE',k).ok
+if t~=ARGV[2] then return nil end
 if (redis.call('MEMORY','USAGE',k) or 1048577)>1048576 then return nil end
 if t=='hash' then return redis.call('HSCAN',k,ARGV[1],'COUNT',30) end
 if t=='set' then return redis.call('SSCAN',k,ARGV[1],'COUNT',30) end
 local n=tonumber(ARGV[1])
-if t=='list' then return {n+30<redis.call('LLEN',k) and tostring(n+30) or '0',redis.call('LRANGE',k,n,n+29)} end
+if t=='list' then return {n+30<redis.call('LLEN',k) and tostring(n+30) or '0',redis.call('LRANGE',k,n,n+29),redis.sha1hex(redis.call('DUMP',k))} end
 if t=='zset' then return {n+30<redis.call('ZCARD',k) and tostring(n+30) or '0',redis.call('ZRANGE',k,n,n+29,'WITHSCORES')} end
 return nil
 "#;
@@ -81,23 +57,30 @@ pub(crate) async fn content(
     cursor: u64,
     kind: &str,
 ) -> Result<Value> {
-    let reply: Option<(String, Vec<Vec<u8>>)> = redis::cmd("EVAL")
+    let reply: Option<redis::Value> = redis::cmd("EVAL")
         .arg(CONTENT)
         .arg(1)
         .arg(name)
         .arg(cursor)
+        .arg(kind.split_whitespace().next().unwrap_or_default())
         .query_async(conn)
         .await
         .map_err(|_| "无法加载键内容")?;
-    let Some((next, items)) = reply else {
+    let Some(reply) = reply else {
         return Ok(Value::Null);
+    };
+    let (next, items, revision): (String, Vec<Vec<u8>>, String) = if kind.starts_with("list") {
+        redis::from_redis_value(&reply).map_err(|_| "列表读取失败")?
+    } else {
+        let (n, i) = redis::from_redis_value(&reply).map_err(|_| "成员读取失败")?;
+        (n, i, String::new())
     };
     let width = if kind.starts_with("hash") || kind.starts_with("zset") {
         2
     } else {
         1
     };
-    let rows = items
+    let entries = items
         .chunks(width)
         .map(|row| {
             let cells: Option<Vec<&str>> = row
@@ -108,12 +91,18 @@ pub(crate) async fn content(
                         .filter(|s| safe(s) && s.len() <= 4096)
                 })
                 .collect();
-            cells
-                .map(|a| a.join(" · "))
+            cells.filter(|c| c.len() == width)
+        })
+        .collect::<Vec<_>>();
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|c| {
+            c.as_ref()
+                .map(|v| v.join(" · "))
                 .unwrap_or_else(|| "******".into())
         })
-        .collect::<Vec<String>>();
-    Ok(json!({"rows":rows,"next":next}))
+        .collect();
+    Ok(json!({"rows":rows,"revision":revision,"entries":entries,"next":next}))
 }
 #[tauri::command]
 pub async fn redis_detail(
@@ -122,7 +111,7 @@ pub async fn redis_detail(
     name: String,
     cursor: Option<String>,
 ) -> Result<Value> {
-    let (p, saved) = service.db.get(&id)?;
+    let (p, saved) = service.db.scoped(&id)?;
     check_target(&p, &name)?;
     let pass = service.session_secret(&id, saved)?;
     let (mut conn, _lease) = redis_connection(&service, &p, &pass).await?;
@@ -177,7 +166,7 @@ async fn replace(
 impl Service {
     pub async fn change_string(&self, id: &str, c: Change, password: &str) -> Result<()> {
         let _lock = self.bin.lock.try_lock().map_err(|_| "有操作正在进行")?;
-        let (p, saved) = self.db.get(id)?;
+        let (p, saved) = self.db.scoped(id)?;
         check_target(&p, &c.name)?;
         if password.is_empty() || self.session_secret(id, saved)? != password {
             return Err("连接密码不正确".into());
@@ -209,8 +198,6 @@ impl Service {
         if old == c.after.as_bytes() && expires == expiry {
             return Err("内容没有变化".into());
         }
-        let item = uuid::Uuid::new_v4().to_string();
-        let identity = format!("{id}:{item}");
         let snap = Snapshot {
             name: c.name,
             value: old,
@@ -219,18 +206,7 @@ impl Service {
                 json!({"kind":"redisValue","after":c.after,"expiry":expiry,"originalExpiry":expires}),
             ),
         };
-        let encrypted = self.bin.vault.seal(&identity, &snap)?;
-        self.db.stage(&item, id, &encrypted)?;
-        let (owner, blob) = self.db.read_copy(&item)?;
-        let data = self.bin.vault.open(&identity, blob)?;
-        if owner != id
-            || snap.edit != data.edit
-            || snap.value != data.value
-            || snap.name != data.name
-            || snap.ttl != data.ttl
-        {
-            return Err("无法验证备份".into());
-        }
+        let item = self.stage_change(id, &snap)?;
         replace(
             &mut conn,
             &snap.name,
@@ -243,7 +219,7 @@ impl Service {
         self.db.mark_deleted(&item)
     }
     pub async fn restore_string(&self, id: &str, item: &str, snap: Snapshot) -> Result<()> {
-        let (p, saved) = self.db.get(id)?;
+        let (p, saved) = self.db.scoped(id)?;
         check_target(&p, &snap.name)?;
         let (mut conn, _lease) =
             redis_connection(self, &p, &self.session_secret(id, saved)?).await?;
@@ -269,7 +245,7 @@ pub async fn redis_update(
     change: Change,
     password: String,
 ) -> Result<()> {
-    let target = uuid::Uuid::parse_str(&id).map_err(|_| "连接无效")?;
+    let target = uuid::Uuid::parse_str(crate::scope::root(&id)).map_err(|_| "连接无效")?;
     let result = crate::recycle::bounded(service.change_string(&id, change, &password)).await;
     crate::audit("redis_update", target, result.is_ok());
     result

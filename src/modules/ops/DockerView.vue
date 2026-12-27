@@ -9,6 +9,8 @@ import {
   ScrollText,
   Activity,
   Stethoscope,
+  PieChart,
+  Warehouse,
   Loader2,
   ChevronDown,
   ChevronRight,
@@ -21,6 +23,8 @@ import {
 import { mask } from "../../api/privacy";
 import { copyText } from "../../api/clipboard";
 import { useOps, type Asset } from "../../stores/ops";
+import ComposeScale from "./compose-scale.vue";
+import DockerDaily from "./docker-daily.vue";
 import DockerDetails, { type Details } from "./docker-details.vue";
 import DockerStreams from "./docker-streams.vue";
 import DockerLogs from "./docker-logs.vue";
@@ -55,7 +59,12 @@ import DockerDiagnosis from "./docker-diagnosis.vue";
 import { type Observation, states as stateLabels } from "./docker-observation";
 
 import DockerHistory, { type ReleaseRecord } from "./docker-history.vue";
+import DockerConfig from "./docker-config.vue";
+import EngineExtras from "./engine-extras.vue";
+import DockerWatch from "./docker-watch.vue";
 import DockerRelease from "./docker-release.vue";
+import DockerRegistry from "./docker-registry.vue";
+import DockerDisk from "./docker-disk.vue";
 import DockerTools from "./docker-tools.vue";
 import TerminalPane from "./TerminalPane.vue";
 const pages = [
@@ -64,12 +73,17 @@ const pages = [
   ["projects", "Compose", FileCode2],
   ["streams", "日志中心", ScrollText],
   ["networks", "网络", Network],
+  ["disk", "空间分析", PieChart],
+  ["registry", "镜像仓库", Warehouse],
   ["volumes", "存储卷", HardDrive],
+  ["watch", "事件与更新", Activity],
   ["releases", "发布记录", History],
 ] as const;
 type Page = (typeof pages)[number][0] | "files" | "create" | "rebuild";
 const section = ref<Page>("containers"),
   working = ref(false),
+  cloning = ref(false),
+  configOpen = ref(false),
   releaseOpen = ref(false),
   rollbackEntry = ref<ReleaseRecord>(),
   checked = ref<string[]>([]),
@@ -119,6 +133,14 @@ const containers = ref<Container[]>([]),
   filter = ref(""),
   folded = ref(new Set<string>()),
   searchFolds = ref(new Set<string>());
+const errorsOnly = ref(false),
+  ruleScope = computed(() =>
+    [props.asset.project, props.asset.env, props.asset.id].join("/"),
+  );
+async function abnormal() {
+  await run("logs");
+  if (panel.value === "logs") errorsOnly.value = true;
+}
 const logs = ref<string>(),
   history = ref<Record<string, Sample[]>>({}),
   diagnostic = ref<Observation>(),
@@ -172,6 +194,7 @@ function clearPanel() {
   shell.value = "";
   paused.value = false;
   panel.value = undefined;
+  errorsOnly.value = false;
   logs.value = undefined;
   diagnostic.value = undefined;
   details.value = undefined;
@@ -197,6 +220,43 @@ function destination() {
     hub.describe(props.asset),
     props.asset.env,
   ].join(" · ");
+}
+const terminalForm = ref(false),
+  execShell = ref("/bin/sh"),
+  execUser = ref(""),
+  execDir = ref("");
+async function independent() {
+  const c = current.value;
+  if (!c || busy.value) return;
+  const config = {
+    id: props.asset.id,
+    container: c.id,
+    name: c.name,
+    shell: execShell.value,
+    user: execUser.value.trim(),
+    workdir: execDir.value.trim(),
+  };
+  if (
+    (await preview(
+      "打开独立终端",
+      destination() +
+        "\n" +
+        mask(
+          [
+            c.name,
+            config.shell,
+            config.user || "默认用户",
+            config.workdir || "默认目录",
+          ].join(" · "),
+        ) +
+        "\n以所选用户权限执行命令。",
+    )) &&
+    current.value?.id === c.id &&
+    props.visible
+  ) {
+    terminalForm.value = false;
+    hub.openDockerShell(props.asset, config);
+  }
 }
 async function terminal(cmd: string) {
   if (!current.value || busy.value) return;
@@ -246,6 +306,60 @@ async function updated(id?: string) {
     if (!matchesSelection.value) search.value = filter.value = "";
     collapsed.value.delete(row.compose || "独立容器");
   }
+}
+async function latestRelease() {
+  const row = current.value;
+  if (!row || busy.value) return;
+  working.value = true;
+  error.value = info.value = "";
+  let entry: ReleaseRecord | undefined;
+  try {
+    const data = await request<{ rows: ReleaseRecord[] }>(
+      props.asset.id,
+      "releaseHistory",
+      row.id,
+    );
+    entry = data.rows.find(
+      (r) => r.created === row.id || r.container === row.id,
+    );
+  } catch (e) {
+    error.value = scrub(String(e));
+    return;
+  } finally {
+    working.value = false;
+  }
+  if (!props.visible || current.value?.id !== row.id) return;
+  if (!entry) {
+    info.value = "本机暂无该容器的发布记录";
+    return;
+  }
+  if (
+    entry.status === 1 &&
+    entry.created === row.id &&
+    entry.name === row.name
+  ) {
+    if (
+      (await preview(
+        "查看最近发布并预览回滚？",
+        scrub(
+          row.name +
+            " · " +
+            new Date(entry.time).toLocaleString() +
+            "\n" +
+            entry.before +
+            " → " +
+            entry.after,
+        ),
+      )) &&
+      props.visible &&
+      current.value?.id === row.id
+    )
+      await fromHistory(entry);
+  } else
+    info.value =
+      "最近发布 " +
+      new Date(entry.time).toLocaleString() +
+      " · 无可核实的回滚目标，请核对发布记录";
 }
 async function fromHistory(entry: ReleaseRecord) {
   if (busy.value || !entry.created) return;
@@ -418,6 +532,10 @@ async function run(action: Action) {
     for (const key of Object.keys(history.value))
       if (!currentIds.has(key)) delete history.value[key];
     containers.value = rows;
+    hub.containerIndex[props.asset.id] = rows.map(({ id, name }) => ({
+      id,
+      name,
+    }));
     loaded.value = true;
     if (!states.value.includes(filter.value)) filter.value = "";
     if (!current.value) select(rows[0]?.id || "");
@@ -457,6 +575,46 @@ const progress = computed(() => {
         : "";
   }
 });
+watch(
+  () => hub.containerTarget,
+  async (value) => {
+    if (!value || value.engine !== props.asset.id) return;
+    hub.containerTarget = undefined;
+    if (!loaded.value) await run("list");
+    if (!containers.value.some((c) => c.id === value.id)) {
+      info.value = "未找到该容器，请刷新";
+      return;
+    }
+    section.value = "containers";
+    search.value = "";
+    filter.value = "";
+    select(value.id);
+  },
+  { immediate: true },
+);
+watch(
+  () => hub.logTarget,
+  async (target) => {
+    if (!target || target.engine !== props.asset.id) return;
+    hub.logTarget = undefined;
+    if (busy.value) {
+      info.value = "请等待当前操作完成后重试";
+      return;
+    }
+    if (!loaded.value) await run("list");
+    if (error.value || !props.visible || !loaded.value) return;
+    const ids = target.ids
+      .filter((id) => containers.value.some((c) => c.id === id))
+      .slice(0, 32);
+    if (!ids.length) {
+      info.value = "异常容器已变化，请刷新列表";
+      return;
+    }
+    streamIds.value = ids;
+    section.value = "streams";
+  },
+  { immediate: true, flush: "post" },
+);
 </script>
 
 <template>
@@ -477,6 +635,13 @@ const progress = computed(() => {
   /></a-modal>
   <div class="op-line op-head docker-head">
     <Boxes /><b>{{ mask(hub.describe(asset)) }}</b>
+    <EngineExtras
+      v-if="loaded"
+      :key="asset.id"
+      :asset="asset"
+      :current="current"
+      :containers="containers"
+    />
     <small v-if="loaded">{{ containers.length }} 个容器</small>
     <div class="spacer" />
     <input
@@ -488,7 +653,7 @@ const progress = computed(() => {
       placeholder="筛选 Compose、容器或镜像"
     />
     <button
-      v-if="section === 'containers'"
+      v-if="section === 'containers' || section === 'watch'"
       class="play"
       @click="run('list')"
       :disabled="busy"
@@ -542,17 +707,55 @@ const progress = computed(() => {
     @busy="working = $event"
     @updated="released"
   />
+  <DockerConfig
+    v-if="current && configOpen"
+    :cloning="cloning"
+    :key="current.id"
+    :asset-id="asset.id"
+    :target="destination()"
+    :current="current"
+    @close="configOpen = false"
+    @busy="working = $event"
+    @updated="
+      (id, notice) => {
+        configOpen = false;
+        released(id, notice);
+      }
+    "
+  />
+  <DockerWatch
+    v-if="section === 'watch'"
+    :key="asset.id"
+    :target="destination()"
+    :visible="visible"
+    :containers="containers"
+    :asset-id="asset.id"
+  />
   <DockerHistory
-    v-if="section === 'releases'"
+    v-else-if="section === 'releases'"
     :asset-id="asset.id"
     @rollback="fromHistory"
   />
   <DockerStreams
     v-else-if="section === 'streams'"
+    :key="streamIds.join()"
     :asset-id="asset.id"
     :rows="containers"
+    :scope="ruleScope"
     :initial="streamIds"
     :visible="visible"
+  />
+  <DockerRegistry
+    v-else-if="section === 'registry'"
+    :asset-id="asset.id"
+    :target="destination()"
+    @busy="working = $event"
+  />
+  <DockerDisk
+    v-else-if="section === 'disk'"
+    :asset-id="asset.id"
+    :target="destination()"
+    @busy="working = $event"
   />
   <DockerTools
     v-else-if="section !== 'containers'"
@@ -696,6 +899,28 @@ const progress = computed(() => {
         <small>{{ mask(current.status) }}</small>
         <div class="op-line docker-lifecycle">
           <button
+            v-if="!current.compose"
+            class="op-stroke"
+            :disabled="busy || current.state !== 'running'"
+            @click="
+              cloning = false;
+              configOpen = true;
+            "
+          >
+            编辑配置
+          </button>
+          <button
+            v-if="!current.compose"
+            class="op-stroke"
+            :disabled="busy || current.state !== 'running'"
+            @click="
+              cloning = true;
+              configOpen = true;
+            "
+          >
+            克隆容器
+          </button>
+          <button
             v-for="cmd in controls"
             :key="cmd.action"
             class="op-stroke"
@@ -726,6 +951,47 @@ const progress = computed(() => {
           </button>
         </div>
       </div>
+      <div class="op-line" style="flex-wrap: wrap">
+        <ComposeScale
+          v-if="current.compose"
+          :key="current.id"
+          :row="current"
+          :asset="asset"
+          :disabled="busy"
+          @refresh="updated()"
+        />
+        <button
+          :disabled="busy || current.state !== 'running'"
+          @click="
+            execDir = execUser = '';
+            terminalForm = true;
+          "
+        >
+          独立终端
+        </button>
+        <button :disabled="busy" @click="abnormal">异常日志</button>
+        <button :disabled="busy" @click="latestRelease">最近发布与回滚</button>
+        <button
+          v-if="
+            host?.kind === 'ssh' &&
+            host.env === asset.env &&
+            host.project === asset.project
+          "
+          @click="hub.openTerminal(host)"
+        >
+          主机终端
+        </button>
+      </div>
+      <DockerDaily
+        v-if="current"
+        :key="current.id"
+        :asset="asset.id"
+        :row="current"
+        :target="destination()"
+        :busy="busy"
+        @busy="working = $event"
+        @updated="updated"
+      />
       <div class="op-ok" v-if="info">{{ info }}</div>
       <div class="op-line detail-actions">
         <button
@@ -771,6 +1037,39 @@ const progress = computed(() => {
       <div v-if="busy" class="op-line docker-progress" role="status">
         {{ progress }}
       </div>
+      <a-modal
+        v-model:open="terminalForm"
+        title="独立容器终端"
+        ok-text="预览"
+        cancel-text="取消"
+        @ok="independent"
+      >
+        <p>{{ mask(current.name) }}</p>
+        <p>
+          Shell　<select v-model="execShell">
+            <option
+              v-for="s in ['/bin/sh', '/bin/bash', '/bin/ash', '/bin/zsh']"
+              :key="s"
+            >
+              {{ s }}
+            </option>
+          </select>
+        </p>
+        <p>
+          <input
+            class="op-text"
+            aria-label="容器用户"
+            v-model="execUser"
+            placeholder="用户或 UID，可选"
+          />
+        </p>
+        <input
+          class="op-text"
+          aria-label="工作目录"
+          v-model="execDir"
+          placeholder="工作目录绝对路径，可选"
+        />
+      </a-modal>
       <div v-if="shell" class="dk-terminal">
         <TerminalPane
           :key="terminalKey"
@@ -795,6 +1094,8 @@ const progress = computed(() => {
       <DockerDetails
         v-else-if="panel === 'details' && details"
         :details="details"
+        :asset="asset"
+        :container="selected"
       />
       <DockerStats
         v-else-if="panel === 'stats' && history[selected]?.length"
@@ -811,6 +1112,8 @@ const progress = computed(() => {
       />
       <DockerLogs
         v-else-if="panel === 'logs' && logs !== undefined"
+        :scope="ruleScope"
+        :errors-only="errorsOnly"
         :logs="logs"
         :paused="paused"
         @pause="paused = !paused"

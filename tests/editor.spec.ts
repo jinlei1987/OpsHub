@@ -29,7 +29,10 @@ test("连接、表、表头和单元格右键菜单，筛选后修改正确的�
               rows:
                 args.text === "sessions"
                   ? [["17", "demo", "active", "IO", "5", "SELECT"]]
-                  : [["17", "20", "demo", "3"]],
+                  : [
+                      ["17", "20", "demo", "3", "4", "fixture", "request"],
+                      ["20", "31", "demo", "4", "7", "other", "—"],
+                    ],
             };
           if (cmd === "execute") {
             calls.push(args.action);
@@ -119,6 +122,13 @@ test("连接、表、表头和单元格右键菜单，筛选后修改正确的�
   await expect(page.locator(".diagnostic tbody")).toContainText("active");
   await page.getByText("锁等待", { exact: true }).click();
   await expect(page.locator(".diagnostic tbody")).toContainText("20");
+  await expect(page.locator(".diagnostic")).toContainText("17 → 20 → 31");
+  await expect(
+    page.locator(".diagnostic").getByText("取消查询").last(),
+  ).toBeDisabled();
+  await page.locator(".diagnostic").getByText("结束会话").first().click();
+  await expect(page.locator(".ant-modal")).toContainText("阻塞会话 20");
+  await page.locator(".ant-modal .ant-btn-default").click();
   await page.locator(".ant-drawer-close").click();
   await page.locator(".diagnostic").waitFor({ state: "hidden" });
   await page.getByTitle("预览 public.orders").click(right);

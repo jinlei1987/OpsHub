@@ -107,37 +107,107 @@ pub async fn redis_request(
             .map_err(|_| fail)?;
         return Ok(json!({"version":"Redis"}));
     }
-    let pattern = if text.is_empty() { "*" } else { text };
-    let (mut cursor, mut keys) = (0u64, Vec::<String>::new());
+    if action == "redis_inspect" {
+        return inspect::redis_info(&mut conn, text).await;
+    }
+    let (mut cursor, pattern) = if action == "redis_scan" {
+        let pair: (String, String) =
+            serde_json::from_str(text).map_err(|_| "无效的 Redis 分页参数")?;
+        (
+            pair.0.parse::<u64>().map_err(|_| "无效的 Redis 游标")?,
+            pair.1,
+        )
+    } else {
+        (0, text.to_owned())
+    };
+    let pattern = if pattern.is_empty() { "*" } else { &pattern };
+    let mut keys = Vec::new();
+    let mut skipped = 0;
+    let mut bytes = 0;
     for _ in 0..8 {
         let (next, batch): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
             .arg(pattern)
             .arg("COUNT")
-            .arg(80)
+            .arg(60)
             .query_async(&mut conn)
             .await
             .map_err(|_| fail)?;
         cursor = next;
-        keys.extend(batch.iter().map(|k| String::from_utf8_lossy(k).to_string()));
-        if cursor == 0 || keys.len() >= 500 {
+        // SCAN 的 COUNT 只是提示，必须消费整批；截断后继续会永久漏掉这一批末尾的键。
+        for raw in batch {
+            if raw.len() > 4096 || raw.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            match String::from_utf8(raw) {
+                Ok(key) if !key.chars().any(char::is_control) => {
+                    bytes += key.len();
+                    keys.push(key);
+                }
+                _ => skipped += 1,
+            }
+        }
+        if cursor == 0 || keys.len() >= 450 || bytes >= 524288 {
             break;
         }
     }
     keys.sort();
     keys.dedup();
-    let more = cursor != 0 || keys.len() > 500;
-    keys.truncate(500);
+    let next = (cursor != 0).then(|| cursor.to_string());
     if action == "catalog" {
-        return Ok(json!({"version":"Redis","objects":keys}));
+        // 只对已选中的独立实例读拓扑。ACL 不允许时保留当前 DB，不推测数据库数量。
+        let info = redis::cmd("INFO")
+            .arg("keyspace")
+            .query_async::<String>(&mut conn)
+            .await
+            .ok();
+        let config = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg("databases")
+            .query_async::<Vec<String>>(&mut conn)
+            .await
+            .unwrap_or_default();
+        let mut counts = std::collections::BTreeMap::new();
+        if let Some(raw) = &info {
+            for line in raw.lines() {
+                if let Some((i, s)) = line.strip_prefix("db").and_then(|s| s.split_once(":keys=")) {
+                    if let (Ok(n), Ok(count)) = (
+                        i.parse::<u16>(),
+                        s.split(',').next().unwrap_or("").parse::<u64>(),
+                    ) {
+                        counts.insert(n, count);
+                    }
+                }
+            }
+        }
+        let max = config
+            .get(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+            .min(1024);
+        let mut ids = (0..max)
+            .chain(counts.keys().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        ids.insert(p.database.parse().map_err(|_| fail)?);
+        if info.is_some() {
+            for i in &ids {
+                counts.entry(*i).or_insert(0);
+            }
+        }
+        let databases: Vec<_> = ids.iter().map(u16::to_string).collect();
+        return Ok(
+            json!({"version":"Redis","objects":keys,"redisCursor":next,"skipped":skipped,"databases":databases,"redisCounts":counts}),
+        );
     }
     Ok(
-        json!({"columns":["Key"],"rows":keys.into_iter().map(|k|vec![k]).collect::<Vec<_>>(),"more":more}),
+        json!({"columns":["Key"],"rows":keys.into_iter().map(|k|vec![k]).collect::<Vec<_>>(),
+        "more":next.is_some(),"redisCursor":next,"skipped":skipped}),
     )
 }
 
-pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str) -> Result<Value> {
+pub(crate) async fn mongo_database(p: &Profile, password: &str) -> Result<mongodb::Database> {
     let mut options =
         ClientOptions::parse(format!("mongodb://{}:{}", p.host, p.resolved_port().await?))
             .await
@@ -161,7 +231,10 @@ pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str
         );
     }
     let client = mongodb::Client::with_options(options).map_err(|_| "MongoDB 参数无效")?;
-    let db = client.database(&p.database);
+    Ok(client.database(&p.database))
+}
+pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str) -> Result<Value> {
+    let db = mongo_database(p, password).await?;
     let fail = "MongoDB 请求失败，请检查地址、认证库和访问权限";
     if action == "test" {
         db.run_command(doc! {"ping":1}).await.map_err(|_| fail)?;
@@ -170,6 +243,9 @@ pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str
     if action == "catalog" {
         let names = db.list_collection_names().await.map_err(|_| fail)?;
         return Ok(json!({"objects":names,"version":"MongoDB"}));
+    }
+    if action == "mongo_inspect" {
+        return inspect::mongo_info(&db, text).await;
     }
     let opts: Value = if action == "mongo_page" {
         serde_json::from_str(text).map_err(|_| "查询参数错误")?
@@ -222,6 +298,8 @@ pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str
     if !sort.contains_key("_id") {
         sort.insert("_id", 1);
     }
+    let mut identities = vec![];
+    let full = projection.is_empty();
     let mut cursor = collection
         .find(filter)
         .sort(sort)
@@ -239,6 +317,11 @@ pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str
             more = true;
             break;
         }
+        identities.push(
+            row.get("_id")
+                .filter(|_| full)
+                .and_then(crate::mongo_edit::identity),
+        );
         let id = row.remove("_id").map(|i| i.to_string()).unwrap_or_default();
         let data =
             serde_json::to_string(&mongodb::bson::Bson::Document(row).into_canonical_extjson())
@@ -249,7 +332,9 @@ pub async fn mongo_request(p: &Profile, password: &str, action: &str, text: &str
         }
         rows.push(vec![id, data]);
     }
-    Ok(json!({"columns":["_id","文档"],"rows":rows,"more":more,"stable":true}))
+    Ok(
+        json!({"mongoIds":identities,"columns":["_id","文档"],"rows":rows,"more":more,"stable":true}),
+    )
 }
 
 pub async fn redis_connection(
@@ -297,3 +382,5 @@ fn safe_filter(value: &mongodb::bson::Bson) -> bool {
         _ => true,
     }
 }
+
+pub(crate) mod inspect;

@@ -1,3 +1,4 @@
+import { track } from "../stores/activities";
 import { access } from "./project-access";
 import { resultCell } from "./sql";
 import type { Definition } from "./schema";
@@ -40,6 +41,7 @@ export const targetLabel = (
       ":" +
       p.port;
 export interface Profile {
+  readOnly?: boolean;
   schema?: string;
   tunnel?: {
     id: string;
@@ -94,6 +96,9 @@ export interface Result {
   columns: string[];
   rows: (string | null)[][];
   more?: boolean;
+  mongoIds?: (string | null)[];
+  redisCursor?: string;
+  skipped?: number;
   message?: string;
 }
 export const names: Record<string, string> = {
@@ -114,6 +119,37 @@ export const emptyProfile = (kind: Kind): Profile => ({
   tls: false,
 });
 export async function api<T>(command: string, args?: Record<string, unknown>) {
+  const finish = track(command, args);
+  try {
+    const result = await send<T>(command, args);
+    if (!finish) return result;
+    const response = result as {
+      cancelled?: boolean;
+      results?: { ok: boolean }[];
+    };
+    const partial = Array.isArray(result)
+      ? result.some(
+          (r) =>
+            (r?.result?.code != null && r.result.code !== 0) ||
+            r?.result?.error,
+        )
+      : Array.isArray(response?.results) && response.results.some((r) => !r.ok);
+    finish?.(
+      result === false ||
+        (result === null && command === "project_export") ||
+        response?.cancelled
+        ? "已取消"
+        : partial
+          ? "有失败项"
+          : "已完成",
+    );
+    return result;
+  } catch (e) {
+    finish?.(String(e).includes("取消") ? "已取消" : "失败 / 待核实");
+    throw e;
+  }
+}
+async function send<T>(command: string, args?: Record<string, unknown>) {
   if (!desktop)
     return Promise.reject(new Error("请在 OpsHub 桌面端连接外部数据库"));
   // 只有后端在业务操作之前返回的项目锁信号允许继续，普通错误不重试。
@@ -167,4 +203,30 @@ export function exportCsv(r: Result) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   return Promise.resolve(true);
+}
+
+// 只读后台巡检不得触发交互式解锁或认证重试。
+export function backgroundRead<T>(
+  command:
+    | "resource_health"
+    | "ssh_monitor"
+    | "docker_request"
+    | "backup_schedule"
+    | "monitor_snapshot"
+    | "site_probe"
+    | "execute",
+  args: Record<string, unknown>,
+) {
+  if (
+    !desktop ||
+    (command === "execute" &&
+      (args.action !== "diagnostic" || args.text !== "metrics")) ||
+    (command === "docker_request" &&
+      !["list", "usageSnapshot", "eventWindow"].includes(
+        String(args.action),
+      )) ||
+    (command === "backup_schedule" && args.action !== "status")
+  )
+    return Promise.reject(new Error("无法执行后台巡检"));
+  return invoke<T>(command, args);
 }

@@ -1,26 +1,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adapters;
+mod audit_log;
 mod backup;
 mod bastion;
 mod bin_store;
 mod credentials;
 mod csv_stream;
+mod database_admin;
 mod drivers;
 mod edit;
 mod model;
+mod mongo_edit;
 mod ops;
+mod privacy;
 mod project_keys;
 mod recycle;
+mod redis_keys;
+mod redis_member;
 mod redis_value;
 mod repository;
 mod scope;
 mod service;
+mod site_probe;
 mod sql_session;
 #[cfg(target_os = "macos")]
 mod tab_menu;
 mod transfer;
 mod vault;
 mod workspace;
+mod workspace_backups;
+mod xlsx;
 
 use model::{Profile, JDBC};
 use repository::Repository;
@@ -68,6 +77,14 @@ async fn update_connection(
     service: State<'_, Service>,
 ) -> Result<(), String> {
     let target = uuid::Uuid::parse_str(&id).map_err(|_| "连接无效")?;
+    let old = service.db.get(&id)?.0;
+    if old.read_only && !profile.read_only {
+        backup::confirm(format!(
+            "关闭只读保护？{} · {} / {}",
+            old.env, old.name, old.database
+        ))
+        .await?;
+    }
     let result = service
         .update_connection(&id, &profile, &password, remember)
         .await;
@@ -91,6 +108,7 @@ async fn save_connection(
     if JDBC.contains(&profile.kind.as_str()) {
         service.resolve_driver(&profile)?;
     }
+    let _credentials = service.credentials.lock().map_err(|_| "凭据正在使用")?;
     let id =
         service
             .db
@@ -100,6 +118,9 @@ async fn save_connection(
         .lock()
         .unwrap()
         .insert(id.clone(), password);
+    if let Ok(target) = uuid::Uuid::parse_str(&id) {
+        audit("connection_create", target, true)
+    }
     Ok(id)
 }
 #[tauri::command]
@@ -154,6 +175,17 @@ fn disconnect(id: String, remove: bool, service: State<Service>) -> Result<(), S
         service.db.remove(&id)?;
     }
     service.sessions.lock().unwrap().remove(&id);
+    if let Ok(target) = uuid::Uuid::parse_str(&id) {
+        audit(
+            if remove {
+                "connection_remove"
+            } else {
+                "connection_disconnect"
+            },
+            target,
+            true,
+        )
+    }
     Ok(())
 }
 #[tauri::command]
@@ -174,14 +206,30 @@ async fn execute(
                 | "browse"
                 | "metadata"
                 | "diagnostic"
+                | "directory"
+                | "schema_snapshot"
+                | "capacity"
+                | "grants"
+                | "relations"
+                | "import_check"
+                | "programs"
                 | "estimate"
                 | "mongo_page"
                 | "mongo_indexes"
+                | "redis_scan"
+                | "redis_inspect"
+                | "mongo_inspect"
         )
     {
         return Err("请求参数无效".into());
     }
-    service.execute(&id, &request_id, &action, &text).await
+    let result = service.execute(&id, &request_id, &action, &text).await;
+    if matches!(action.as_str(), "query" | "script") {
+        if let Ok(target) = uuid::Uuid::parse_str(scope::root(&id)) {
+            audit("database_query", target, result.is_ok())
+        }
+    }
+    result
 }
 #[tauri::command]
 fn cancel(request_id: String, service: State<Service>) {
@@ -235,7 +283,7 @@ async fn guarded_delete(
     password: String,
     service: State<'_, Service>,
 ) -> Result<(), String> {
-    let connection = uuid::Uuid::parse_str(&id).map_err(|_| "连接无效")?;
+    let connection = uuid::Uuid::parse_str(scope::root(&id)).map_err(|_| "连接无效")?;
     let result = recycle::bounded(service.guarded_delete(&id, &name, &password)).await;
     audit("redis_delete", connection, result.is_ok());
     result
@@ -260,6 +308,8 @@ async fn resolve_copy(
     result
 }
 fn audit(action: &str, target: uuid::Uuid, success: bool) {
+    let action = audit_log::action_type(action);
+    audit_log::append(action, target, success);
     eprintln!(
         "[{}] time={} request={} actor=local action={action} target={target} success={success}",
         if success { "info" } else { "warn" },
@@ -288,14 +338,21 @@ async fn transfer_apply(
     password: String,
     service: State<'_, Service>,
 ) -> Result<Value, String> {
-    let id = uuid::Uuid::parse_str(&token).map_err(|_| "无效的传输计划")?;
+    uuid::Uuid::parse_str(&token).map_err(|_| "无效的传输计划")?;
+    let target = service.transfer.try_lock().ok().and_then(|p| {
+        p.as_ref()
+            .filter(|p| p.token == token)
+            .and_then(|p| p.destination_id())
+    });
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(90),
         service.apply(&token, &password),
     )
     .await
     .unwrap_or_else(|_| Err("提交状态未知，请检查目标表，不要直接重试".into()));
-    audit("transfer", id, result.is_ok());
+    if let Some(id) = target {
+        audit("transfer", id, result.is_ok())
+    }
     result
 }
 #[tauri::command]
@@ -325,14 +382,40 @@ async fn edit_apply(
     password: String,
     service: State<'_, Service>,
 ) -> Result<(), String> {
-    let request = uuid::Uuid::parse_str(&token).map_err(|_| "编辑令牌无效")?;
+    uuid::Uuid::parse_str(&token).map_err(|_| "编辑令牌无效")?;
+    let target = service
+        .bin
+        .edit
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|p| p.token == token)
+        .and_then(|p| uuid::Uuid::parse_str(scope::root(&p.id)).ok());
+    let batch = service
+        .bin
+        .edit
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|p| p.token == token && !p.expired())
+        .and_then(|p| Some((p.id.clone(), p.batch_summary()?)));
+    if let Some((id, summary)) = batch {
+        let (p, _) = service.db.scoped(&id)?;
+        backup::confirm(format!(
+            "{} · {} / {}\n{summary}\n确认提交当前批次？已提交的批次不会随取消而撤回。",
+            p.env, p.name, p.database
+        ))
+        .await?;
+    }
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(45),
         service.edit_apply(&token, &password),
     )
     .await
     .unwrap_or_else(|_| Err("状态未知，请核实原表和回收站，勿重复提交".into()));
-    audit("table_edit", request, result.is_ok());
+    if let Some(id) = target {
+        audit("table_edit", id, result.is_ok())
+    }
     result
 }
 #[tauri::command]
@@ -370,11 +453,15 @@ fn main() {
                 .try_lock()
                 .map_err(|_| std::io::Error::other("工作区已被使用，请先退出另一实例"))?;
             app.manage(lease);
+            let db = Repository(dir.join("workspace.sqlite"));
+            audit_log::init(&db)?;
+            app.manage(workspace_backups::Backups::startup(&dir)?);
+            app.manage(ops::portable::Preview::default());
             app.manage(backup::Jobs::default());
             app.manage(csv_stream::Exports::default());
+            app.manage(xlsx::Streams::default());
             app.manage(sql_session::Pool::default());
             let _ = bastion::DIRECTORY.set(dir.clone());
-            let db = Repository(dir.join("workspace.sqlite"));
             db.init()?;
             db.init_ops().map_err(std::io::Error::other)?;
             project_keys::init(&db).map_err(std::io::Error::other)?;
@@ -396,11 +483,13 @@ fn main() {
                 sessions: Default::default(),
                 running: Default::default(),
             });
+            backup::schedule::start(app.handle().clone());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                     handle.state::<csv_stream::Exports>().expire();
+                    handle.state::<xlsx::Streams>().expire();
                     handle.state::<sql_session::Pool>().expire();
                     let state = handle.state::<Service>();
                     if let Ok(mut plan) = state.transfer.try_lock() {
@@ -427,17 +516,31 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bastion::bastion_sessions,
+            audit_log::audit_history,
             ops::project_save,
+            ops::health::resource_health,
+            ops::portable::project_export,
+            ops::portable::project_preview,
+            ops::portable::project_import,
             project_keys::project_access,
             project_keys::project_status,
+            project_keys::project_import_legacy,
             project_keys::project_lock,
-            ops::project_link,
+            ops::projects::project_link,
+            ops::projects::project_lock_current,
+            ops::projects::project_archive,
+            ops::projects::project_management,
+            ops::projects::project_forget,
+            project_keys::project_change_password,
+            project_keys::recovery::project_recovery_issue,
+            project_keys::recovery::project_reset_password,
             ops::asset_save,
             ops::model_request,
             ops::containers::docker_request,
             ops::containers::docker_terminal,
             ops::managed::ssh_test,
             ops::files::ssh_files,
+            ops::files::transfer::checkpoint::ssh_transfer_restore,
             ops::files::transfer::ssh_transfer,
             ops::files::transfer::ssh_transfer_control,
             ops::tools::ssh_monitor,
@@ -466,17 +569,27 @@ fn main() {
             transfer_discard,
             redis_value::redis_detail,
             redis_value::redis_update,
+            redis_member::redis_member_update,
+            mongo_edit::mongo_update,
             guarded_delete,
             recycle_items,
             resolve_copy,
+            workspace_backups::workspace_backups,
+            workspace_backups::workspace_restore,
             workspace::workspace_dirty,
             workspace::sql_file,
             workspace::query_archive,
             workspace::workspace_snapshot,
+            workspace::monitor_snapshot,
+            site_probe::site_probe,
             export_csv,
+            xlsx::export_xlsx,
+            xlsx::xlsx_stream,
             csv_stream::csv_stream,
             inventory,
+            backup::history::backup_history,
             backup::database_backup,
+            backup::schedule::backup_schedule,
             sql_session::sql_session,
             backup::cancel_database_backup,
             test_connection,
@@ -484,6 +597,8 @@ fn main() {
             update_connection,
             unlock,
             disconnect,
+            workspace::open_loopback,
+            database_admin::database_admin,
             execute,
             cancel
         ])

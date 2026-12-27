@@ -1,4 +1,5 @@
-//! 一个任务绑定一个已确认的顶层条目。队列和续传状态只活在本次应用进程内。
+//! 一个任务绑定一个已确认的顶层条目。任务清单和断点使用项目密钥加密。
+pub(crate) mod checkpoint;
 use super::*;
 use crate::ops::{managed, Asset};
 use std::{
@@ -25,6 +26,8 @@ pub struct Selection {
     local: String,
     remote: String,
     root_id: String,
+    #[serde(default)]
+    policy: Conflict,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Signal {
@@ -34,6 +37,7 @@ enum Signal {
 }
 
 struct Job {
+    checkpoint: checkpoint::Checkpoint,
     host: Asset,
     signal: watch::Sender<Signal>,
     plan: tokio::sync::Mutex<Plan>,
@@ -51,6 +55,7 @@ impl Default for Jobs {
     }
 }
 struct Progress<'a> {
+    checkpoint: Option<(&'a checkpoint::Checkpoint, &'a Asset)>,
     signal: watch::Receiver<Signal>,
     slots: &'a Semaphore,
     permit: Option<SemaphorePermit<'a>>,
@@ -108,6 +113,7 @@ pub async fn ssh_transfer_control(jobs: State<'_, Jobs>, id: String, action: Str
         if job.plan.try_lock().is_err() {
             return Err("请先取消任务".into());
         }
+        job.checkpoint.clear()?;
         map.remove(&id);
         return Ok(());
     }
@@ -129,6 +135,7 @@ pub async fn ssh_transfer_control(jobs: State<'_, Jobs>, id: String, action: Str
 
 #[tauri::command]
 pub async fn ssh_transfer(
+    service: State<'_, crate::service::Service>,
     links: State<'_, Links>,
     jobs: State<'_, Jobs>,
     session: String,
@@ -139,6 +146,7 @@ pub async fn ssh_transfer(
     uuid(&id)?;
     let live = links.get(&session)?;
     let target = uuid(&live.asset.id)?;
+    let retry = request.is_none();
     let job = {
         let mut map = jobs.map.lock().map_err(|_| FAILED)?;
         if let Some(req) = request {
@@ -156,8 +164,10 @@ pub async fn ssh_transfer(
                 return Err("请选择有效的传输目录和文件".into());
             }
             let local = local_path(&root, &req.local)?;
-            let plan = Plan::new(local, req.remote, req.name, req.action == "upload");
+            let mut plan = Plan::new(local, req.remote, req.name, req.action == "upload");
+            plan.policy = req.policy;
             let job = Arc::new(Job {
+                checkpoint: checkpoint::Checkpoint::new(&service, &live.asset, &id)?,
                 host: live.asset.clone(),
                 signal: watch::channel(Signal::Run).0,
                 plan: plan.into(),
@@ -173,7 +183,22 @@ pub async fn ssh_transfer(
         }
     };
     let mut plan = job.plan.try_lock().map_err(|_| "任务正在执行")?;
+    if retry {
+        crate::backup::confirm(format!(
+            "{} · {} · 校验断点并继续{}？\n本机 {}\n远端 {}",
+            live.asset.env,
+            live.asset.name,
+            if plan.upload { "上传" } else { "下载" },
+            plan.local.join(&plan.name).display(),
+            plan.path(&plan.name)
+        ))
+        .await?;
+        if !Arc::ptr_eq(&live, &links.get(&session)?) {
+            return Err(DISCONNECTED.into());
+        }
+    }
     let mut progress = Progress {
+        checkpoint: Some((&job.checkpoint, &live.asset)),
         signal: job.signal.subscribe(),
         slots: &jobs.slots,
         permit: None,
@@ -198,6 +223,7 @@ pub async fn ssh_transfer(
     let cancelled = result.as_ref().is_err_and(|e| e == STOP);
     if result.is_ok() || cancelled {
         jobs.map.lock().map_err(|_| FAILED)?.remove(&id);
+        job.checkpoint.clear()?;
     }
     crate::audit(
         if plan.upload {
@@ -216,17 +242,32 @@ pub async fn ssh_transfer(
             return Err(error);
         }
     }
-    Ok(json!({"bytes":plan.bytes,"cancelled":cancelled,"completed":plan.done}))
+    Ok(
+        json!({"bytes":plan.bytes,"cancelled":cancelled,"completed":plan.done,"skipped":plan.skipped,"renamed":plan.renamed}),
+    )
 }
 
-#[derive(PartialEq, Clone)]
+#[derive(PartialEq, Clone, serde::Serialize, Deserialize)]
 struct Item {
     name: String,
     dir: bool,
     size: u64,
     modified: Option<u64>,
 }
+#[derive(Clone, Copy, Default, serde::Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Conflict {
+    #[default]
+    Stop,
+    Skip,
+    Rename,
+    Overwrite,
+    Newer,
+}
 struct Plan {
+    skipped: usize,
+    renamed: Vec<String>,
+    policy: Conflict,
     local: PathBuf,
     remote: String,
     name: String,
@@ -246,6 +287,9 @@ impl Plan {
             name,
             upload,
             items: Vec::new(),
+            policy: Conflict::Stop,
+            skipped: 0,
+            renamed: Vec::new(),
             total: 0,
             done: 0,
             bytes: 0,
@@ -350,6 +394,9 @@ impl Plan {
         if self.items.is_empty() {
             self.scan(s, p).await?;
         }
+        if let Some((cp, a)) = p.checkpoint {
+            cp.start(self, a)?;
+        }
         p.send(self, "running", 0, true);
         while let Some(item) = self.items.get(self.done).cloned() {
             p.check().await?;
@@ -360,17 +407,27 @@ impl Plan {
             let remote = self.path(&item.name);
             let local = self.local.join(&item.name);
             if item.dir {
-                if self.upload {
+                if self.policy != Conflict::Stop
+                    && self
+                        .destination(s, &item.name)
+                        .await?
+                        .is_some_and(|v| v.dir)
+                {
+                    // 合并普通目录，对每个文件单独处理冲突。
+                } else if self.upload {
                     s.create_dir(remote).await.map_err(|_| EXISTS)?;
                 } else {
                     fs::create_dir(local).await.map_err(|_| EXISTS)?;
                 }
             } else {
-                self.file(s, &item, p).await?;
+                self.file(s, &item, p, crate::backup::confirm).await?;
                 self.partial = None;
             }
             self.done += 1;
             self.bytes += item.size;
+            if let Some((cp, _)) = p.checkpoint {
+                cp.save(self)?;
+            }
             p.send(self, "running", 0, false);
         }
         Ok(())
@@ -390,9 +447,107 @@ impl Plan {
 }
 
 impl Plan {
-    async fn file(&mut self, s: &SftpSession, item: &Item, p: &mut Progress<'_>) -> Result<()> {
-        let remote = self.path(&item.name);
-        let local = self.local.join(&item.name);
+    async fn destination(&self, s: &SftpSession, name: &str) -> Result<Option<Item>> {
+        if self.upload {
+            match operations::absent(s, &self.path(name)).await {
+                Ok(()) => return Ok(None),
+                Err(e) if e == EXISTS => {}
+                Err(e) => return Err(e),
+            }
+        } else if let Err(e) = fs::symlink_metadata(self.local.join(name)).await {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(LOCAL.into());
+        }
+        Plan::new(
+            self.local.clone(),
+            self.remote.clone(),
+            name.into(),
+            !self.upload,
+        )
+        .inspect(s, name)
+        .await
+        .map(Some)
+    }
+    fn skip_existing(&self, item: &Item, old: &Item) -> Result<bool> {
+        match self.policy {
+            Conflict::Stop => Err(EXISTS.into()),
+            Conflict::Skip => Ok(true),
+            Conflict::Newer => {
+                let local = if self.upload { item } else { old };
+                let remote = if self.upload { old } else { item };
+                let l = local.modified.ok_or(CHANGED)? / 1_000_000_000;
+                let r = remote.modified.ok_or(CHANGED)?;
+                Ok(if self.upload { l <= r } else { r <= l })
+            }
+            _ => Ok(false),
+        }
+    }
+    async fn file<F: std::future::Future<Output = Result<()>>>(
+        &mut self,
+        s: &SftpSession,
+        item: &Item,
+        p: &mut Progress<'_>,
+        confirm: impl FnOnce(String) -> F,
+    ) -> Result<()> {
+        let mut dest = item.name.clone();
+        let mut old = self.destination(s, &dest).await?;
+        if let Some(prior) = &old {
+            if prior.dir {
+                return Err(EXISTS.into());
+            }
+            if self.skip_existing(item, prior)? {
+                self.cleanup(s).await;
+                self.skipped += 1;
+                return Ok(());
+            }
+            if self.policy == Conflict::Rename {
+                let (stem, ext) = item
+                    .name
+                    .rsplit_once('.')
+                    .filter(|(stem, ext)| {
+                        !ext.contains('/') && !stem.ends_with('/') && !stem.is_empty()
+                    })
+                    .map(|(a, b)| (a, format!(".{b}")))
+                    .unwrap_or((&item.name, String::new()));
+                for i in 1..=1000 {
+                    dest = format!("{stem} ({i}){ext}");
+                    if self.destination(s, &dest).await?.is_none() {
+                        old = None;
+                        break;
+                    }
+                }
+                if old.is_some() {
+                    return Err(EXISTS.into());
+                }
+            } else {
+                let label = if self.upload {
+                    self.path(&dest)
+                } else {
+                    self.local.join(&dest).display().to_string()
+                };
+                let host = p
+                    .checkpoint
+                    .map(|(_, a)| format!("{} · {}", a.env, a.name))
+                    .unwrap_or_default();
+                confirm(format!(
+                    "{} · {}覆盖 {}（原文件 {} 字节）？原件保留为同目录 .opshub-….bak。",
+                    host,
+                    if self.upload { "上传" } else { "下载" },
+                    label,
+                    prior.size
+                ))
+                .await?;
+                p.check().await?;
+                self.parents(s, &item.name).await?;
+            }
+        }
+        let remote = self.path(if self.upload { &dest } else { &item.name });
+        let local = self
+            .local
+            .join(if self.upload { &item.name } else { &dest });
+        let backup = format!("{}.opshub-{}.bak", dest, uuid::Uuid::new_v4());
         let parent = item
             .name
             .rsplit_once('/')
@@ -402,7 +557,6 @@ impl Plan {
             .clone()
             .unwrap_or_else(|| format!("{parent}.opshub-{}.part", uuid::Uuid::new_v4()));
         if self.upload {
-            operations::absent(s, &remote).await?;
             let mut input = fs::File::open(&local).await.map_err(|_| LOCAL)?;
             let tmp = self.path(&temp);
             let (mut output, offset) = if self.partial.is_some() {
@@ -425,6 +579,9 @@ impl Plan {
             } else {
                 let out = create(s, &tmp).await?;
                 self.partial = Some(temp);
+                if let Some((cp, _)) = p.checkpoint {
+                    cp.save(self)?;
+                }
                 (out, 0)
             };
             self.stream(&mut input, &mut output, offset, item.size, p)
@@ -437,12 +594,26 @@ impl Plan {
             {
                 return Err(CHANGED.into());
             }
-            operations::absent(s, &remote).await?;
-            s.rename(&tmp, &remote).await.map_err(|_| FAILED)?;
-        } else {
-            if fs::try_exists(&local).await.map_err(|_| LOCAL)? {
-                return Err(EXISTS.into());
+            if self.destination(s, &dest).await? != old {
+                return Err(CHANGED.into());
             }
+            let bak = self.path(&backup);
+            if old.is_some() {
+                operations::absent(s, &bak).await?;
+                s.rename(&remote, &bak).await.map_err(|_| FAILED)?;
+            }
+            if operations::absent(s, &remote).await.is_err()
+                || s.rename(&tmp, &remote).await.is_err()
+            {
+                if old.is_some()
+                    && (operations::absent(s, &remote).await.is_err()
+                        || s.rename(&bak, &remote).await.is_err())
+                {
+                    return Err(format!("替换失败，请从备份恢复 {backup}"));
+                }
+                return Err(FAILED.into());
+            }
+        } else {
             let mut input = s.open(&remote).await.map_err(|_| FAILED)?;
             let tmp = self.local.join(&temp);
             let (mut output, offset) = if self.partial.is_some() {
@@ -467,6 +638,9 @@ impl Plan {
                 opts.mode(0o600);
                 let out = opts.open(&tmp).await.map_err(|_| EXISTS)?;
                 self.partial = Some(temp);
+                if let Some((cp, _)) = p.checkpoint {
+                    cp.save(self)?;
+                }
                 (out, 0)
             };
             self.stream(&mut input, &mut output, offset, item.size, p)
@@ -483,10 +657,27 @@ impl Plan {
                 return Err(CHANGED.into());
             }
             // 不用会覆盖已有目标的 rename，创建同目录硬链接后仅清理本任务的临时名字。
-            fs::hard_link(&tmp, &local)
-                .await
-                .map_err(|_| "目标已存在或文件系统不支持硬链接，未覆盖")?;
+            if self.destination(s, &dest).await? != old {
+                return Err(CHANGED.into());
+            }
+            let bak = self.local.join(&backup);
+            if old.is_some() {
+                fs::hard_link(&local, &bak).await.map_err(|_| LOCAL)?;
+                if self.destination(s, &dest).await? != old {
+                    return Err(CHANGED.into());
+                }
+                fs::remove_file(&local).await.map_err(|_| LOCAL)?;
+            }
+            if fs::hard_link(&tmp, &local).await.is_err() {
+                if old.is_some() && fs::hard_link(&bak, &local).await.is_err() {
+                    return Err(format!("替换失败，请从备份恢复 {backup}"));
+                }
+                return Err("目标已存在或文件系统不支持硬链接，未覆盖".into());
+            }
             let _ = fs::remove_file(tmp).await;
+        }
+        if dest != item.name {
+            self.renamed.push(dest)
         }
         Ok(())
     }
@@ -557,6 +748,7 @@ pub(super) async fn test_copy(s: &SftpSession, dir: &Path, name: &str, upload: b
     let mut plan = Plan::new(dir.canonicalize().unwrap(), "/".into(), name.into(), upload);
     let (_tx, signal) = watch::channel(Signal::Run);
     let mut p = Progress {
+        checkpoint: None,
         signal,
         slots: &Semaphore::new(2),
         permit: None,
@@ -575,6 +767,7 @@ mod tests {
         let (tx, signal) = watch::channel(Signal::Run);
         let slots = Semaphore::new(1);
         let mut p = Progress {
+            checkpoint: None,
             signal,
             slots: &slots,
             permit: None,
@@ -629,6 +822,7 @@ mod tests {
 
         let (_tx, signal) = watch::channel(Signal::Run);
         let mut p = Progress {
+            checkpoint: None,
             signal,
             slots: &Semaphore::new(2),
             permit: None,
@@ -636,6 +830,62 @@ mod tests {
             output: &Channel::new(|_| Ok(())),
             last: Instant::now(),
         };
+        let mut copy = Plan::new(dest.clone(), "/".into(), "tree".into(), false);
+        copy.policy = Conflict::Skip;
+        copy.run(&s, &mut p).await.unwrap();
+        assert_eq!(copy.skipped, 2);
+        let mut copy = Plan::new(dest.clone(), "/".into(), "tree".into(), false);
+        copy.policy = Conflict::Rename;
+        copy.run(&s, &mut p).await.unwrap();
+        assert!(dest.join("tree/zero (1)").is_file());
+
+        for upload in [true, false] {
+            let (from, to, name) = if upload {
+                (&src, &remote, "replace-up")
+            } else {
+                (&remote, &dest, "replace-down")
+            };
+            fs::write(from.join(name), b"fresh").await.unwrap();
+            fs::write(to.join(name), b"original").await.unwrap();
+            let mut plan = Plan::new(
+                if upload { src.clone() } else { dest.clone() },
+                "/".into(),
+                name.into(),
+                upload,
+            );
+            plan.policy = Conflict::Overwrite;
+            let item = plan.inspect(&s, name).await.unwrap();
+            assert!(plan
+                .file(&s, &item, &mut p, |_| async { Err("取消".into()) })
+                .await
+                .is_err());
+            assert_eq!(fs::read(to.join(name)).await.unwrap(), b"original");
+            plan.file(&s, &item, &mut p, |description| async move {
+                assert!(description.contains(name));
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(fs::read(to.join(name)).await.unwrap(), b"fresh");
+            let bak = std::fs::read_dir(to)
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{name}.opshub-"))
+                })
+                .unwrap();
+            assert_eq!(fs::read(bak.path()).await.unwrap(), b"original");
+            plan.policy = Conflict::Newer;
+            let mut source = item.clone();
+            source.modified = Some(if upload { 3_000_000_000 } else { 3 });
+            let mut old = item;
+            old.modified = Some(if upload { 2 } else { 2_000_000_000 });
+            assert!(!plan.skip_existing(&source, &old).unwrap());
+            old.modified = Some(if upload { 3 } else { 3_000_000_000 });
+            assert!(plan.skip_existing(&source, &old).unwrap());
+        }
         for upload in [true, false] {
             let (from, to, name) = if upload {
                 (&src, &remote, "resume-up")

@@ -28,8 +28,16 @@ struct Session {
     used: Instant,
     ticket: Option<(String, String, Instant)>,
     changes: u64,
+    points: Vec<u64>,
 }
 impl Pool {
+    pub(crate) fn active(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.as_ref().is_none_or(|s| crate::scope::root(&s.id) == id))
+    }
     pub fn expire(&self) {
         self.0.lock().unwrap().retain(|_, s| {
             s.as_ref().is_none_or(|s| {
@@ -57,6 +65,11 @@ impl Session {
         let mut answer: Value = serde_json::from_str(&line).map_err(|_| CLOSED)?;
         if let Some(err) = answer["error"].as_str() {
             return Err(err.into());
+        }
+        if answer["recovered"] == true {
+            self.ticket = None;
+            self.used = Instant::now();
+            return Ok(answer);
         }
         if action == "preview" {
             let token = Uuid::new_v4().to_string();
@@ -105,6 +118,9 @@ async fn run(service: &Service, session: &mut Option<Session>, r: &Request) -> R
         let _guard = service.credentials.lock().unwrap();
         service.endpoint(&r.id)?
     };
+    if matches!(action, "preview" | "apply" | "commit") {
+        p.writable()?;
+    }
     // 手动事务过期后绝不能把下一次预览降级为自动提交。
     if r.manual != session.as_ref().is_some_and(|s| s.manual) {
         return Err(STALE.into());
@@ -150,6 +166,7 @@ async fn run(service: &Service, session: &mut Option<Session>, r: &Request) -> R
             used: Instant::now(),
             ticket: None,
             changes: 0,
+            points: vec![],
         });
     }
     let s = session.as_mut().ok_or(STALE)?;
@@ -195,6 +212,46 @@ async fn run(service: &Service, session: &mut Option<Session>, r: &Request) -> R
             return Err(STALE.into());
         }
     }
+    if matches!(action, "mark" | "rewind") {
+        if !s.manual || s.ticket.is_some() {
+            return Err(STALE.into());
+        }
+        if action == "mark" {
+            if s.points.len() >= 32 {
+                return Ok(json!({"notice":"最多 32 个保存点"}));
+            }
+            s.send(action, "").await?;
+            s.points.push(s.changes);
+        } else {
+            let n = r
+                .sql
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i > 0 && i <= s.points.len())
+                .ok_or(STALE)?;
+            let changes = s.points[n - 1];
+            let ok = rfd::AsyncMessageDialog::new()
+                .set_title("再次确认局部回滚")
+                .set_description(format!(
+                    "{} / {} · {}\n回到保存点 {}，撤销之后的 {} 行操作，后续保存点失效。",
+                    p.name,
+                    p.database,
+                    p.env,
+                    n,
+                    s.changes - changes
+                ))
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show()
+                .await;
+            if ok != rfd::MessageDialogResult::Ok {
+                return Ok(json!({"notice":"已取消，事务仍在进行"}));
+            }
+            s.send(action, &n.to_string()).await?;
+            s.changes = changes;
+            s.points.truncate(n);
+        }
+        return Ok(json!({"points":s.points.len()}));
+    }
     if action == "discard" {
         s.ticket = None;
     }
@@ -224,6 +281,8 @@ pub async fn sql_session(
             | "next"
             | "apply"
             | "discard"
+            | "mark"
+            | "rewind"
             | "rollback"
             | "commit"
     ) || request.sql.len() > 65536
@@ -279,6 +338,9 @@ pub async fn sql_session(
     } else {
         all.remove(&key);
     }
-    crate::audit(&format!("sql_{}", request.action), id, result.is_ok());
+    let succeeded = result
+        .as_ref()
+        .is_ok_and(|v| v["recovered"] != true && v.get("notice").is_none());
+    crate::audit(&format!("sql_{}", request.action), id, succeeded);
     result
 }

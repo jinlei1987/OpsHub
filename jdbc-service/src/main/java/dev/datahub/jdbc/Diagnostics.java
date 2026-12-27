@@ -22,13 +22,22 @@ final class Diagnostics {
         ORDER BY state='idle',state_change LIMIT 200
         """;
     private static final String MYSQL_LOCKS = """
-        SELECT w.waiting_pid,w.blocking_pid,w.locked_table,w.wait_age_secs
+        SELECT w.waiting_pid,w.blocking_pid,w.locked_table,w.wait_age_secs,
+               TIMESTAMPDIFF(SECOND,w.blocking_trx_started,NOW()),w.blocking_trx_id,
+               (SELECT CONCAT(e.THREAD_ID,'/',e.EVENT_ID) FROM performance_schema.threads t
+               JOIN performance_schema.events_statements_current e ON t.THREAD_ID=e.THREAD_ID
+               WHERE t.PROCESSLIST_ID=w.blocking_pid AND e.END_EVENT_ID IS NULL LIMIT 1)
         FROM sys.innodb_lock_waits w ORDER BY w.wait_age_secs DESC LIMIT 200
         """;
     private static final String PG_LOCKS = """
-        SELECT a.pid,b.pid,a.datname,extract(epoch FROM now()-a.query_start)::bigint
+        SELECT a.pid,b.pid,a.datname,extract(epoch FROM now()-a.query_start)::bigint,
+               extract(epoch FROM now()-p.xact_start)::bigint,
+               CASE WHEN p.backend_type='client backend' AND p.datname=current_database()
+                 THEN p.backend_start::text || '/' || p.xact_start::text END,
+               CASE WHEN p.state='active' THEN p.query_start::text END
         FROM pg_catalog.pg_stat_activity a
         CROSS JOIN LATERAL unnest(pg_catalog.pg_blocking_pids(a.pid)) AS b(pid)
+        LEFT JOIN pg_catalog.pg_stat_activity p ON p.pid=b.pid
         ORDER BY a.query_start LIMIT 200
         """;
     private static final String MYSQL_SLOW = """
@@ -60,7 +69,12 @@ final class Diagnostics {
                     throw new IllegalArgumentException("请选择原始 SELECT 或 WITH 语句");
                 return estimate(stmt,sql,mysql);
             }
+            if(text.equals("replication")) return Monitoring.replication(stmt,mysql);
+            if(text.equals("catalog")) stmt.setMaxRows(5001);
             String sql=switch(text) {
+                case "metrics" -> Monitoring.metrics(stmt,mysql);
+                case "health" -> mysql ? Monitoring.MYSQL_HEALTH : Monitoring.PG_HEALTH;
+                case "catalog" -> mysql ? Monitoring.MYSQL_CATALOG : Monitoring.PG_CATALOG;
                 case "sessions" -> mysql ? MYSQL_SESSIONS : PG_SESSIONS;
                 case "locks" -> mysql ? MYSQL_LOCKS : PG_LOCKS;
                 case "slow" -> mysql ? MYSQL_SLOW : PG_SLOW;
@@ -82,13 +96,51 @@ final class Diagnostics {
                 }
             }catch(SQLException exception){
                 throw new IllegalArgumentException(switch(text) {
+                    case "health","catalog","metrics" -> "请核对系统统计视图、版本及读取权限";
                     case "slow" -> mysql?"请检查 performance_schema 语句摘要及读取权限":"请检查 public.pg_stat_statements、版本与读取权限";
                     case "locks" -> mysql?"请检查 sys.innodb_lock_waits 视图及读取权限":"请检查锁等待视图和访问权限";
                     default -> "无法读取会话，请检查数据库版本与权限";
                 },exception);
             }
+            if(text.equals("catalog") && rows.size()>5000) throw new IllegalArgumentException("超过 5000 条元数据，已停止快照");
             return Map.of("rows",rows);
         } finally { db.rollback(); }
+    }
+
+    static Map<String,Object> resolve(Connection db,Target target,JsonNode request) throws SQLException {
+        boolean mysql=target.kind().equals("mysql");
+        if (!mysql && !target.kind().equals("postgres")) throw new IllegalArgumentException("暂不支持");
+        long id=request.path("pid").asLong(-1);
+        boolean stop=request.path("terminate").asBoolean(false);
+        String token=request.path("transaction").asText("");
+        String query=request.path("statement").asText("");
+        if(id<=0 || token.isBlank() || token.equals("—") || (!stop && (query.isBlank() || query.equals("—"))))
+            throw new IllegalArgumentException("无法核实阻塞源");
+        try (var stmt=db.createStatement()) {
+            stmt.setQueryTimeout(8);
+            boolean found=false;
+            // 再查当前等待关系和事务标识，不能只根据可复用的 PID 操作。
+            try (var rs=stmt.executeQuery(mysql?MYSQL_LOCKS:PG_LOCKS)) {
+                while(rs.next()) if(rs.getLong(2)==id && token.equals(rs.getString(6))
+                    && (stop || query.equals(rs.getString(7)))) {found=true;break;}
+            }
+            if (!found) throw new IllegalArgumentException("阻塞关系、事务或语句已变化，请刷新");
+            if(mysql) stmt.execute((stop?"KILL CONNECTION ":"KILL QUERY ")+id);
+            else {
+                String fn=stop?"pg_terminate_backend":"pg_cancel_backend";
+                String sql="SELECT pg_catalog."+fn+"(pid) FROM pg_catalog.pg_stat_activity WHERE pid=? AND pid<>pg_backend_pid() AND backend_type='client backend' AND datname=current_database() AND backend_start::text || '/' || xact_start::text=?"
+                    +(stop?"":" AND state='active' AND query_start::text=?");
+                try(var ps=db.prepareStatement(sql)){
+                    ps.setQueryTimeout(8);
+                    ps.setLong(1,id);ps.setString(2,token);
+                    if(!stop)ps.setString(3,query);
+                    try(var rs=ps.executeQuery()){
+                        if(!rs.next() || !rs.getBoolean(1))throw new IllegalArgumentException("信号未发送，请核对会话和权限");
+                    }
+                }
+            }
+        }
+        return Map.of("sent",true);
     }
 
     private static Map<String,Object> estimate(Statement stmt,String sql,boolean mysql)

@@ -18,7 +18,7 @@ use std::{
 use tauri::{ipc::Channel, State};
 use tokio::{sync::mpsc, time::timeout};
 
-pub(super) const STORE: &str = "dev.datahub.ssh";
+pub(crate) const STORE: &str = "dev.datahub.ssh";
 const INVALID: &str = "SSH 凭据格式无效";
 const KEY_ERROR: &str = "无法解析私钥，请检查格式和口令";
 const DENIED: &str = "SSH 认证失败，请检查账号、密码或私钥";
@@ -29,6 +29,8 @@ const CHANGED: &str = "主机指纹已变化，已停止认证。请向管理员
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Options {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub jump: String,
     pub mode: String,
     pub key_path: String,
     pub remember: bool,
@@ -37,6 +39,9 @@ pub struct Options {
 }
 impl Options {
     pub fn check(&self) -> Result<()> {
+        if !self.jump.is_empty() {
+            uuid(&self.jump)?;
+        }
         match self.mode.as_str() {
             "password" if self.key_path.is_empty() => Ok(()),
             "key"
@@ -50,7 +55,8 @@ impl Options {
     }
 }
 fn same_host(a: &Asset, b: &Asset) -> bool {
-    a.host == b.host
+    a.ssh.as_ref().map(|o| &o.jump) == b.ssh.as_ref().map(|o| &o.jump)
+        && a.host == b.host
         && a.port == b.port
         && a.env == b.env
         && a.project == b.project
@@ -107,95 +113,222 @@ impl client::Handler for Verify {
         Ok(false)
     }
 }
-pub type Transport = client::Handle<Verify>;
-pub(super) async fn connect(mut a: Asset, secret: String) -> Result<(Transport, String)> {
-    let cfg = a.ssh.clone().ok_or("请选择密码或指定私钥")?;
-    if cfg.mode == "password" && secret.is_empty() {
-        return Err(REQUIRED.into());
+pub struct Transport {
+    handle: client::Handle<Verify>,
+    // 目标会话持有自动拨号的跳板，最后一个引用关闭时一并释放。
+    _hop: Option<Arc<Transport>>,
+}
+impl std::ops::Deref for Transport {
+    type Target = client::Handle<Verify>;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
     }
-    if secret.len() > 1024 || secret.contains('\0') {
-        return Err(INVALID.into());
+}
+#[cfg(test)]
+pub(super) async fn connect(a: Asset, secret: String) -> Result<(Transport, String)> {
+    Links::default().dial(a, secret).await
+}
+impl Links {
+    async fn dial(&self, a: Asset, secret: String) -> Result<(Transport, String)> {
+        self.route(a, secret, None).await
     }
-    ssh::resolve(&mut a).await?;
-    let verified = Arc::new(Mutex::new(String::new()));
-    let label = a
-        .bastion
-        .as_ref()
-        .map(|b| b.description())
-        .unwrap_or_else(|| format!("{}:{}", a.host, a.port));
-    let handler = Verify {
-        pin: cfg.fingerprint.clone(),
-        label,
-        verified: verified.clone(),
-    };
-    let mut config = client::Config::default();
-    config.keepalive_interval = Some(Duration::from_secs(20));
-    config.keepalive_max = 3;
-    let socket = timeout(
-        Duration::from_secs(12),
-        tokio::net::TcpStream::connect((a.host.as_str(), a.port)),
-    )
-    .await
-    .map_err(|_| TIMEOUT)?
-    .map_err(|_| "无法连接 SSH 主机，请检查地址和端口")?;
-    let connection = timeout(
-        Duration::from_secs(60),
-        client::connect_stream(Arc::new(config), socket, handler),
-    )
-    .await
-    .map_err(|_| TIMEOUT)?;
-    let fp = verified.lock().map_err(|_| LOST)?.clone();
-    let mut handle = connection.map_err(|_| {
-        if fp.is_empty() {
-            "SSH 握手失败，请检查服务及算法兼容性"
-        } else if !cfg.fingerprint.is_empty() && fp != cfg.fingerprint {
-            CHANGED
-        } else {
-            "主机验证已取消或握手失败"
+    pub(super) async fn routed(
+        &self,
+        repo: &Repository,
+        a: &Asset,
+        input: String,
+        stored: bool,
+    ) -> Result<(Transport, String)> {
+        if a.jump().is_empty() {
+            return if stored {
+                self.login(a, input).await
+            } else {
+                self.dial(a.clone(), input).await
+            };
         }
-    })?;
-    if fp.is_empty() {
-        return Err("未取得主机指纹".into());
+        let hops = a.jumps(|id| repo.asset(id, "ssh"))?;
+        let mut upstream = None;
+        let mut pending = vec![];
+        for hop in &hops {
+            if hop.ssh.as_ref().is_none_or(|o| o.fingerprint.is_empty()) {
+                return Err("请先核验跳板机指纹".into());
+            }
+            if let Some(live) = self.matching(hop)? {
+                upstream = Some(live);
+                break;
+            }
+            pending.push(hop);
+        }
+        for hop in pending.into_iter().rev() {
+            let secret = self.passwords.password(hop, String::new()).await?;
+            let result = self.route(hop.clone(), secret, upstream).await;
+            audit("ssh_jump", uuid(&hop.id)?, result.is_ok());
+            if matches!(&result,Err(e) if matches!(e.as_str(), REQUIRED|INVALID|KEY_ERROR|DENIED|CHANGED))
+            {
+                self.forget(hop)
+            }
+            upstream = Some(Arc::new(
+                result
+                    .map_err(|e| {
+                        format!("自动连接跳板机 {} 失败，请核对凭据和链路。{e}", hop.name)
+                    })?
+                    .0,
+            ));
+        }
+        let secret = if stored {
+            self.passwords.password(a, input).await?
+        } else {
+            input
+        };
+        let result = self.route(a.clone(), secret, upstream).await;
+        if stored
+            && matches!(&result,Err(e) if matches!(e.as_str(), REQUIRED|INVALID|KEY_ERROR|DENIED|CHANGED))
+        {
+            self.forget(a)
+        }
+        result
     }
-    let auth = async {
-        if cfg.mode == "key" {
-            let key = tokio::task::spawn_blocking(move || {
-                let m = std::fs::metadata(&cfg.key_path).map_err(|_| "无法读取所选私钥")?;
-                if !m.is_file() || m.len() > 1024 * 1024 {
-                    return Err("私钥文件无效");
-                }
-                keys::load_secret_key(
-                    &cfg.key_path,
-                    (!secret.is_empty()).then_some(secret.as_str()),
-                )
-                .map_err(|_| KEY_ERROR)
-            })
+    async fn route(
+        &self,
+        mut a: Asset,
+        secret: String,
+        mut upstream: Option<Arc<Transport>>,
+    ) -> Result<(Transport, String)> {
+        let cfg = a.ssh.clone().ok_or("请选择密码或指定私钥")?;
+        if cfg.mode == "password" && secret.is_empty() {
+            return Err(REQUIRED.into());
+        }
+        if secret.len() > 1024 || secret.contains('\0') {
+            return Err(INVALID.into());
+        }
+        ssh::resolve(&mut a).await?;
+        let verified = Arc::new(Mutex::new(String::new()));
+        let label = a
+            .bastion
+            .as_ref()
+            .map(|b| b.description())
+            .unwrap_or_else(|| format!("{}:{}", a.host, a.port));
+        let handler = Verify {
+            pin: cfg.fingerprint.clone(),
+            label,
+            verified: verified.clone(),
+        };
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(20));
+        config.keepalive_max = 3;
+        let config = Arc::new(config);
+        let connection = if cfg.jump.is_empty() {
+            let socket = timeout(
+                Duration::from_secs(12),
+                tokio::net::TcpStream::connect((a.host.as_str(), a.port)),
+            )
             .await
-            .map_err(|_| "私钥加载失败")??;
-            let hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|_| LOST)?
-                .flatten();
-            handle
-                .authenticate_publickey(a.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await
-                .map_err(|_| LOST)
+            .map_err(|_| TIMEOUT)?
+            .map_err(|_| "无法连接 SSH 主机，请检查地址和端口")?;
+            timeout(
+                Duration::from_secs(60),
+                client::connect_stream(config, socket, handler),
+            )
+            .await
         } else {
-            handle
-                .authenticate_password(a.user, secret)
-                .await
-                .map_err(|_| LOST)
+            // 仅复用已经由用户验证的上游连接，跳板离线时绝不能回落到直连。
+            if a.bastion.is_some() || cfg.jump == a.id {
+                return Err("跳板机配置冲突".into());
+            }
+            if upstream.is_none() {
+                upstream = self
+                    .sessions
+                    .lock()
+                    .map_err(|_| LOST)?
+                    .values()
+                    .find(|l| {
+                        l.asset.id == cfg.jump
+                            && (l.asset.project == a.project
+                                || (a.project == super::repository::DEMO_PROJECT_ID
+                                    && l.asset.project.is_empty()))
+                            && l.asset.env == a.env
+                            && l.asset
+                                .ssh
+                                .as_ref()
+                                .is_some_and(|v| v.jump.is_empty() && !v.fingerprint.is_empty())
+                            && !l.client.is_closed()
+                    })
+                    .map(|l| l.client.clone());
+            }
+            let hop = upstream.as_ref().ok_or("请先连接同项目同环境的跳板机")?;
+            let ch = timeout(
+                Duration::from_secs(12),
+                hop.channel_open_direct_tcpip(a.host.clone(), a.port.into(), "127.0.0.1", 0),
+            )
+            .await
+            .map_err(|_| TIMEOUT)?
+            .map_err(|_| "跳板机无法转发到目标主机，请检查权限与地址")?;
+            timeout(
+                Duration::from_secs(60),
+                client::connect_stream(config, ch.into_stream(), handler),
+            )
+            .await
         }
-    };
-    if !timeout(Duration::from_secs(15), auth)
-        .await
-        .map_err(|_| TIMEOUT)??
-        .success()
-    {
-        return Err(DENIED.into());
+        .map_err(|_| TIMEOUT)?;
+        let fp = verified.lock().map_err(|_| LOST)?.clone();
+        let mut handle = connection.map_err(|_| {
+            if fp.is_empty() {
+                "SSH 握手失败，请检查服务及算法兼容性"
+            } else if !cfg.fingerprint.is_empty() && fp != cfg.fingerprint {
+                CHANGED
+            } else {
+                "主机验证已取消或握手失败"
+            }
+        })?;
+        if fp.is_empty() {
+            return Err("未取得主机指纹".into());
+        }
+        let auth = async {
+            if cfg.mode == "key" {
+                let key = tokio::task::spawn_blocking(move || {
+                    let m = std::fs::metadata(&cfg.key_path).map_err(|_| "无法读取所选私钥")?;
+                    if !m.is_file() || m.len() > 1024 * 1024 {
+                        return Err("私钥文件无效");
+                    }
+                    keys::load_secret_key(
+                        &cfg.key_path,
+                        (!secret.is_empty()).then_some(secret.as_str()),
+                    )
+                    .map_err(|_| KEY_ERROR)
+                })
+                .await
+                .map_err(|_| "私钥加载失败")??;
+                let hash = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|_| LOST)?
+                    .flatten();
+                handle
+                    .authenticate_publickey(a.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                    .await
+                    .map_err(|_| LOST)
+            } else {
+                handle
+                    .authenticate_password(a.user, secret)
+                    .await
+                    .map_err(|_| LOST)
+            }
+        };
+        if !timeout(Duration::from_secs(15), auth)
+            .await
+            .map_err(|_| TIMEOUT)??
+            .success()
+        {
+            return Err(DENIED.into());
+        }
+        Ok((
+            Transport {
+                handle,
+                _hop: upstream,
+            },
+            fp,
+        ))
     }
-    Ok((handle, fp))
 }
 #[tauri::command]
 pub async fn ssh_key_file() -> Result<Option<String>> {
@@ -269,8 +402,8 @@ pub async fn prepare(
     a.ssh.as_mut().unwrap().fingerprint = pin;
     let previous = old.as_ref().filter(|p| !forget && same_identity(a, p));
     let (handle, fp) = match previous {
-        Some(host) => links.login(host, secret.to_owned()).await?,
-        None => connect(a.clone(), secret.to_owned()).await?,
+        Some(host) => links.routed(repo, host, secret.to_owned(), true).await?,
+        None => links.routed(repo, a, secret.to_owned(), false).await?,
     };
     a.ssh.as_mut().unwrap().fingerprint = fp;
     let _ = handle
@@ -333,6 +466,7 @@ pub struct Live {
     pub client: Arc<Transport>,
     input: mpsc::Sender<Input>,
     pub root: Mutex<Option<std::path::PathBuf>>,
+    pub(super) forwards: super::tunnel::Forwards,
 }
 #[derive(Clone, Default)]
 pub struct Links {
@@ -340,13 +474,21 @@ pub struct Links {
     passwords: Arc<remembered::Remembered>,
 }
 impl Links {
+    pub(super) fn active(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .sessions
+            .lock()
+            .map_err(|_| LOST)?
+            .values()
+            .any(|s| s.asset.id == id || s.asset.via == id || s.asset.jump() == id))
+    }
     pub(super) fn forget(&self, host: &Asset) {
         self.passwords.forget(host);
     }
 
     pub(super) async fn login(&self, host: &Asset, input: String) -> Result<(Transport, String)> {
         let secret = self.passwords.password(host, input).await?;
-        let result = connect(host.clone(), secret).await;
+        let result = self.dial(host.clone(), secret).await;
         // 网络中断后自动重连仍可复用。认证失败和指纹异常时丢弃原凭据。
         if matches!(&result, Err(e) if matches!(e.as_str(), REQUIRED | INVALID | KEY_ERROR | DENIED | CHANGED))
         {
@@ -387,6 +529,7 @@ pub enum Event {
     End(bool),
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // 保留原 IPC 参数形状，tmux 为可选项。
 pub async fn ssh_connect(
     service: State<'_, Service>,
     links: State<'_, Links>,
@@ -394,6 +537,7 @@ pub async fn ssh_connect(
     session: String,
     size: [u32; 2],
     secret: String,
+    tmux: Option<bool>,
     output: Channel<Event>,
 ) -> Result<()> {
     uuid(&session)?;
@@ -402,7 +546,7 @@ pub async fn ssh_connect(
     if a.ssh.as_ref().is_none_or(|o| o.fingerprint.is_empty()) {
         return Err("请编辑主机并验证指纹".into());
     }
-    let result = links.login(&a, secret).await;
+    let result = links.routed(&service.db, &a, secret, true).await;
     audit("ssh_connect", target, result.is_ok());
     let (handle, _) = result?;
     terminal(
@@ -412,7 +556,12 @@ pub async fn ssh_connect(
         session,
         size,
         output,
-        None,
+        tmux.unwrap_or(false).then(|| {
+            format!(
+                "tmux new-session -A -s opshub_{} || echo 'tmux unavailable'",
+                target.simple()
+            )
+        }),
     )
     .await
 }
@@ -463,6 +612,7 @@ pub(super) async fn terminal(
                 client: client.clone(),
                 input,
                 root: Mutex::new(None),
+                forwards: Mutex::new(Some(Vec::new())),
             }),
         );
     }
@@ -497,7 +647,11 @@ pub(super) async fn terminal(
             }
         }
         if let Ok(mut map) = registry.sessions.lock() {
-            map.remove(&session);
+            if let Some(live) = map.remove(&session) {
+                if let Ok(mut state) = live.forwards.lock() {
+                    state.take();
+                }
+            }
         }
         let _ = output.send(Event::End(!clean));
         // 其他通道仍可能在传输文件或读取日志，关闭当前 PTY 即可。
@@ -644,11 +798,49 @@ mod docker_tests {
         )
         .await
         .unwrap();
+        let mut next = asset.clone();
+        next.id = uuid::Uuid::new_v4().to_string();
+        next.ssh.as_mut().unwrap().jump = asset.id.clone();
+        let (_, password, _) = super::tests::fixture();
+        assert!(Links::default()
+            .dial(next.clone(), password.clone())
+            .await
+            .is_err());
+        let (h, _) = registry.dial(next.clone(), password.clone()).await.unwrap();
+        assert!(!h.is_closed());
+        next.env = "other".into();
+        assert!(registry.dial(next, password).await.is_err());
         let pooled = Pool::default()
             .open(Some(&asset), &registry, String::new())
             .await
             .unwrap();
         assert!(matches!(&pooled,Engine::Managed(c) if Arc::ptr_eq(c,&client)));
+        // 只走隔离的回环服务器，验证检测复用通道，且不会关闭原终端。
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = crate::tests::service();
+        service.db = crate::repository::Repository(dir.path().join("fixture.sqlite"));
+        service.links = registry.clone();
+        service.db.init().unwrap();
+        service.db.init_ops().unwrap();
+        asset.project = "builtin:demo".into();
+        service.db.store_asset(&mut asset, None).unwrap();
+        let mut docker = Asset {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: "docker".into(),
+            name: "fixture".into(),
+            env: "dev".into(),
+            via: asset.id.clone(),
+            project: "builtin:demo".into(),
+            ..Default::default()
+        };
+        service.db.store_asset(&mut docker, None).unwrap();
+        crate::ops::health::probe(&service, "", "dev", &asset.id, "ssh")
+            .await
+            .unwrap();
+        crate::ops::health::probe(&service, "", "dev", &docker.id, "docker")
+            .await
+            .unwrap();
+        assert!(registry.get(&session).is_ok());
         let mut other = asset.clone();
         other.env = "prod".into();
         assert!(registry.matching(&other).unwrap().is_none());

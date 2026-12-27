@@ -21,7 +21,11 @@ impl Repository {
                     .chars()
                     .all(|c| c.is_alphanumeric() || "_.$-".contains(c))
         };
-        if !matches!(profile.kind.as_str(), "mysql" | "postgres")
+        if !matches!(profile.kind.as_str(), "mysql" | "postgres" | "redis")
+            || (profile.kind == "redis"
+                && database
+                    .parse::<u16>()
+                    .map_or(true, |i| i.to_string() != database))
             || !allowed(database)
             || schema.is_some_and(|s| {
                 profile.kind != "postgres"
@@ -42,6 +46,29 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn redis_scope_enforces_read_only_and_canonical_db() {
+        let svc = crate::tests::service();
+        svc.db.init().unwrap();
+        let p = Profile {
+            kind: "redis".into(),
+            env: "local".into(),
+            name: "cache".into(),
+            host: "localhost".into(),
+            port: 6379,
+            database: "0".into(),
+            read_only: true,
+            ..Default::default()
+        };
+        let id = svc.db.insert(&p, None).unwrap();
+        let db = svc.db.scoped(&format!("{id}/1")).unwrap().0;
+        assert_eq!(db.database, "1");
+        assert!(db.writable().is_err());
+        assert_eq!(svc.db.get(&id).unwrap().0.database, "0");
+        for suffix in ["01", "-1", "65536", "1/schema", "x", "1?auth"] {
+            assert!(svc.db.scoped(&format!("{id}/{suffix}")).is_err())
+        }
+    }
     #[test]
     fn scoped_connection_preserves_parent_and_recovery_boundary() {
         let svc = crate::tests::service();

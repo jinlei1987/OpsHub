@@ -1,0 +1,70 @@
+name: macOS ARM64 and UI checks
+on: workflow_dispatch
+permissions:
+  contents: read
+env:
+  DATAHUB_PUBLIC_BUILD: '1'
+jobs:
+  mac:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: test "$(uname -m)" = arm64
+      - run: npm install -g pnpm@11.2.2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm jdbc
+      - run: pnpm test
+      - run: rustup update stable --no-self-update
+      - run: pnpm exec tauri build --bundles app -- --locked
+      - name: Verify resources and build disk image
+        run: |
+          set -euo pipefail
+          app="src-tauri/target/release/bundle/macos/OpsHub.app"
+          resources="$app/Contents/Resources/resources"
+          test "$(lipo -archs "$app/Contents/MacOS/datahub")" = arm64
+          test "$(find "$resources/drivers" -name '*.jar')" = "$resources/drivers/postgres/postgresql.jar"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$(node -p "require('./package.json').version")"
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --deep --strict "$app"
+          DATAHUB_TEST_RESOURCES="$resources" node --test tests/jdbc.test.mjs
+          mkdir image
+          mv "$app" image/
+          ln -s /Applications image/Applications
+          hdiutil create -volname OpsHub -srcfolder image -format UDZO -fs HFS+ OpsHub.dmg
+          hdiutil verify OpsHub.dmg
+          shasum -a 256 OpsHub.dmg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpsHub-macOS-arm64
+          path: OpsHub.dmg
+          if-no-files-found: error
+          retention-days: 7
+  ui:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm install -g pnpm@11.2.2
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm exec playwright install chromium
+      - run: pnpm test:ui --workers=2

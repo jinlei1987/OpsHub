@@ -2,7 +2,7 @@ import { parentId } from "../api/database-scope";
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { Modal, message } from "ant-design-vue";
-import { api, names, targetLabel, type Binding } from "../api/client";
+import { names, targetLabel, type Binding } from "../api/client";
 import { TerminalSquare, Boxes, Bot } from "lucide-vue-next";
 
 // 表单显式选择内置项目，空值仍表示尚未选择。资源树沿用原有的空归属。
@@ -33,12 +33,23 @@ export interface Asset {
     remember: boolean;
     reconnect: boolean;
     fingerprint?: string;
+    jump?: string;
   };
 }
+export type DockerShell = {
+  id: string;
+  container: string;
+  name: string;
+  shell: string;
+  user?: string;
+  workdir?: string;
+};
 interface ResourceTab {
   key: string;
   assetId: string;
+  dockerShell?: DockerShell;
   ordinal: number;
+  tmux?: boolean;
   autoConnect: boolean;
   paneHosts?: string[];
   layout?: "columns" | "rows" | "grid";
@@ -88,9 +99,9 @@ export const useOps = defineStore("ops", () => {
     page = ref(""),
     opened = ref<ResourceTab[]>([]);
   const live = ref<string[]>([]);
-  const shells = ref<{ session: string; assetId: string; number: number }[]>(
-    [],
-  );
+  const shells = ref<
+    { session: string; assetId: string; number: number; tabKey?: string }[]
+  >([]);
   const projectName = (id: string) =>
     projects.value.find((p) => p.id === id)?.name || "项目不可用";
   const modelProjectName = (id: string) => (id ? projectName(id) : "未分组");
@@ -100,6 +111,11 @@ export const useOps = defineStore("ops", () => {
   const hasProject = (id: string) =>
     resourceProjects.value.some((p) => p.id === id);
   // 所属项目只影响保存，不能覆盖发起操作的资源类型或环境。
+  const databaseLink = ref<{
+    asset: string;
+    port: number;
+    kind: import("../api/client").Kind;
+  }>();
   const projectPrompt = ref<{ next: (id: string) => void }>();
   function requestProject(next: (id: string) => void = overview) {
     projectPrompt.value = { next };
@@ -144,6 +160,19 @@ export const useOps = defineStore("ops", () => {
   function modelCenter() {
     page.value = "models";
   }
+  const containerIndex = ref<Record<string, { id: string; name: string }[]>>(
+      {},
+    ),
+    containerTarget = ref<{ engine: string; id: string }>(),
+    fileTarget = ref<{
+      key: string;
+      asset: string;
+      path: string;
+      session?: string;
+    }>(),
+    commandTarget = ref<{ session: string; command: string }>();
+  const diagnosticTarget = ref(""),
+    logTarget = ref<{ engine: string; ids: string[] }>();
   const dialog = ref<"rename" | "move" | "asset" | "">("");
   const editing = ref<Asset>(),
     moving = ref("");
@@ -168,16 +197,48 @@ export const useOps = defineStore("ops", () => {
       )
     );
   }
-  function addTab(a: Asset, autoConnect: boolean) {
+  function addTab(a: Asset, autoConnect: boolean, tmux = false) {
     const key = a.kind === "ssh" ? crypto.randomUUID() : a.id;
     const ordinal = nextOrdinal(a.id);
-    opened.value.push({ key, assetId: a.id, ordinal, autoConnect });
+    opened.value.push({ key, assetId: a.id, ordinal, autoConnect, tmux });
     activate(key);
     return key;
   }
+  function openDockerShell(a: Asset, dockerShell: DockerShell) {
+    if (a.kind !== "docker" || a.id !== dockerShell.id) return;
+    const key = crypto.randomUUID();
+    opened.value.push({
+      key,
+      assetId: a.id,
+      ordinal: nextOrdinal(a.id),
+      dockerShell,
+      autoConnect: true,
+    });
+    activate(key);
+  }
+  function openMount(a: Asset, path: string) {
+    const host = assets.value.find(
+      (h) =>
+        h.kind === "ssh" &&
+        h.id === a.via &&
+        h.project === a.project &&
+        h.env === a.env,
+    );
+    if (!host || !path.startsWith("/") || path.split("/").includes(".."))
+      return;
+    const s = shells.value.find((x) => x.assetId === host.id && x.tabKey);
+    if (s?.tabKey) activate(s.tabKey);
+    else openTerminal(host);
+    fileTarget.value = {
+      key: page.value,
+      asset: host.id,
+      session: s?.session,
+      path,
+    };
+  }
   function open(a: Asset) {
     const hasHost = (t: ResourceTab) =>
-      t.assetId === a.id || t.paneHosts?.includes(a.id);
+      !t.dockerShell && (t.assetId === a.id || t.paneHosts?.includes(a.id));
     const current =
       opened.value.find((t) => t.key === page.value && hasHost(t)) ??
       opened.value.filter(hasHost).at(-1);
@@ -201,6 +262,14 @@ export const useOps = defineStore("ops", () => {
     if (tab) tab.autoConnect = false;
   }
   function tabName(tab: ResourceTab & { asset: Asset }) {
+    if (tab.dockerShell)
+      return (
+        tab.dockerShell.name +
+        " · " +
+        tab.dockerShell.shell.split("/").pop() +
+        " " +
+        tab.ordinal
+      );
     const title =
       tab.ordinal === 1 ? tab.asset.name : tab.asset.name + " · " + tab.ordinal;
     const count = new Set(tab.paneHosts).size;
@@ -211,6 +280,7 @@ export const useOps = defineStore("ops", () => {
     if (!tab) return;
     const a = tab.asset;
     const finish = () => {
+      if (fileTarget.value?.key === id) fileTarget.value = undefined;
       opened.value = opened.value.filter((t) => t.key !== id);
       if (page.value === id) {
         const sibling = opened.value
@@ -225,8 +295,9 @@ export const useOps = defineStore("ops", () => {
       Modal.confirm({
         title: "关闭「" + tabName(tab) + "」？",
         content:
-          a.kind === "ssh"
-            ? "SSH 会话将断开，远程任务可能仍在运行。"
+          a.kind !== "model"
+            ? (a.kind === "ssh" ? "SSH " : "容器终端") +
+              "会话将断开，远程任务可能仍在运行。"
             : "本次对话将在本机清空，已发送的请求无法撤回。",
         okText: "关闭",
         cancelText: "取消",
@@ -292,15 +363,22 @@ export const useOps = defineStore("ops", () => {
       a.name,
     ].join(" / ");
   }
-  async function link(id: string, project: string) {
-    await api("project_link", { connection: id, project });
-    state.value.links = [
-      ...state.value.links.filter(([key]) => key !== id),
-      [id, projectScope(project)],
-    ];
+  const managing = ref<"" | "resources" | "credentials" | "password">("");
+  function move(id: string) {
+    managing.value = "";
+    moving.value = id;
+    dialog.value = "move";
   }
   return {
     state,
+    containerIndex,
+    containerTarget,
+    fileTarget,
+    openMount,
+    openDockerShell,
+    commandTarget,
+    diagnosticTarget,
+    logTarget,
     links,
     owner,
     projects,
@@ -310,6 +388,7 @@ export const useOps = defineStore("ops", () => {
     projectName,
     modelProjectName,
     hasProject,
+    databaseLink,
     projectPrompt,
     requestProject,
     defaultProject,
@@ -330,6 +409,7 @@ export const useOps = defineStore("ops", () => {
     overview,
     open,
     activate,
+    openTmux: (asset: Asset) => addTab(asset, true, true),
     openTerminal,
     dockerFor,
     syncPanes,
@@ -340,6 +420,7 @@ export const useOps = defineStore("ops", () => {
     edit,
     describe,
     caption,
-    link,
+    move,
+    managing,
   };
 });

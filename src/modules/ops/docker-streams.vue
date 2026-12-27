@@ -11,11 +11,59 @@ import {
 } from "./docker-client";
 import DockerLogs from "./docker-logs.vue";
 const props = defineProps<{
+  scope: string;
   assetId: string;
   rows: Container[];
   initial: string[];
   visible: boolean;
 }>();
+const start = ref(""),
+  end = ref(""),
+  period = ref<{ since: string; until: string }>(),
+  rangeError = ref("");
+const later = ref<string[]>([]);
+function page(back: boolean) {
+  const range = period.value;
+  if (!range || busy.value) return;
+  const stamp = logs.value.match(
+    /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z /m,
+  );
+  let until = "";
+  if (back) {
+    if (!stamp) {
+      rangeError.value = "当前页无可用于翻页的日志时间";
+      return;
+    }
+    until = stamp[1] + "." + (stamp[2] || "").padEnd(9, "0") + "Z";
+    if (until <= range.since.replace("Z", "000000Z") || until === range.until) {
+      rangeError.value = "已到起点或同时间戳日志过多";
+      return;
+    }
+    later.value.push(range.until);
+  } else until = later.value.pop() || "";
+  if (!until) return;
+  rangeError.value = "";
+  period.value = { ...range, until };
+  data.value = {};
+  errors.value = {};
+}
+function setRange(live = false) {
+  rangeError.value = "";
+  const a = new Date(start.value),
+    b = new Date(end.value);
+  if (!live && !(b > a)) {
+    rangeError.value = "请填写有效的起止时间，结束时间须晚于开始时间";
+    return;
+  }
+  later.value = [];
+  period.value = live
+    ? undefined
+    : { since: a.toISOString(), until: b.toISOString() };
+  paused.value = false;
+  data.value = {};
+  errors.value = {};
+  refresh.value++;
+}
 const selected = ref(props.initial.slice(0, 32)),
   filter = ref(""),
   paused = ref(false),
@@ -41,6 +89,7 @@ const logs = computed(() => {
     const sourceName = scrub(r.name);
     for (const line of raw.split("\n")) {
       const stamp = line.match(/^(\d{4}-\S+Z) /)?.[1] || "";
+      if (!line) continue;
       lines.push({
         date: stamp,
         text:
@@ -60,8 +109,8 @@ const logs = computed(() => {
 });
 // 每个容器独立游标。同一轮限制并发，切换标签、暂停和改变选择后丢弃旧响应。
 watch(
-  [sources, paused, refresh, () => props.visible],
-  ([rows, hold, manual, visible], old, cleanup) => {
+  [sources, paused, refresh, () => props.visible, period],
+  ([rows, hold, manual, visible, range], old, cleanup) => {
     let active = true,
       timer: ReturnType<typeof setTimeout> | undefined;
     cleanup(() => {
@@ -75,7 +124,7 @@ watch(
     async function poll() {
       busy.value = true;
       const queue = rows.slice();
-      const nextData = { ...data.value };
+      const nextData: Record<string, string> = range ? {} : { ...data.value };
       const nextErrors: Record<string, string> = {};
       async function worker() {
         while (active && queue.length) {
@@ -86,10 +135,18 @@ watch(
               props.assetId,
               "logs",
               id,
-              { since: logCursor(prev) },
+              range ?? { since: logCursor(prev) },
             );
             if (!active) return;
-            nextData[id] = extendLogs(prev, scrub(next.logs));
+            nextData[id] = range
+              ? scrub(next.logs)
+                  .split("\n")
+                  .filter(
+                    (line) =>
+                      !later.value.length || line.split(" ")[0] !== range.until,
+                  )
+                  .join("\n")
+              : extendLogs(prev, scrub(next.logs));
           } catch (e) {
             if (active) nextErrors[id] = scrub(String(e));
           }
@@ -102,7 +159,7 @@ watch(
       data.value = nextData;
       errors.value = nextErrors;
       busy.value = false;
-      if (!hold) timer = setTimeout(poll, 2000);
+      if (!hold && !range) timer = setTimeout(poll, 2000);
     }
     void poll();
   },
@@ -143,8 +200,30 @@ watch(
         <h2>日志中心</h2>
         <small
           >{{ sources.length }} / 32 个来源 ·
-          {{ paused ? "已暂停" : "每轮间隔 2 秒" }} · 最近 2000 行</small
+          {{ period ? "历史时间线" : paused ? "已暂停" : "每轮间隔 2 秒" }} ·
+          最近 2000 行</small
         ><Loader2 v-if="busy" class="op-loader" />
+      </div>
+      <div class="op-line range">
+        <label
+          >从 <input type="datetime-local" step="1" v-model="start"
+        /></label>
+        <label>到 <input type="datetime-local" step="1" v-model="end" /></label>
+        <button @click="setRange()">查询历史</button
+        ><button v-if="period" @click="setRange(true)">返回实时</button>
+        <template v-if="period"
+          ><button :disabled="busy || !logs" @click="page(true)">
+            更早一页</button
+          ><small>第 {{ later.length + 1 }} 页</small
+          ><button :disabled="busy || !later.length" @click="page(false)">
+            较新一页
+          </button></template
+        >
+        <small v-if="rangeError" role="alert">{{ rangeError }}</small>
+        <small v-if="period"
+          >{{ new Date(period.since).toLocaleString() }} 至
+          {{ new Date(period.until).toLocaleString() }} · 本地时间</small
+        >
       </div>
       <p
         v-for="c in sources.filter((c) => errors[c.id])"
@@ -156,9 +235,10 @@ watch(
       </p>
       <DockerLogs
         v-if="sources.length"
+        :scope="scope"
         :logs="logs"
         :busy="busy"
-        :paused="paused"
+        v-bind="period ? {} : { paused }"
         @pause="paused = !paused"
         @refresh="refresh++"
       />
@@ -167,6 +247,16 @@ watch(
   </div>
 </template>
 <style scoped>
+.range {
+  flex-wrap: wrap;
+}
+.range input {
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
 .source {
   padding: var(--gap);
   overflow-wrap: anywhere;

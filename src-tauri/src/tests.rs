@@ -14,6 +14,7 @@ fn profile(kind: &str, port: u16) -> Profile {
         username: String::new(),
         server: String::new(),
         tls: false,
+        read_only: false,
         driver_id: String::new(),
     }
 }
@@ -1340,4 +1341,237 @@ async fn design_cycle() {
             .unwrap();
     }
     std::fs::remove_file(svc.db.0).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "仅针对隔离 Redis 临时容器，在 DB1 写入短期测试键"]
+async fn redis_catalog_scoped_fixture() {
+    let svc = service();
+    svc.db.init().unwrap();
+    let pass = env::var("OPSHUB_FIXTURE_SECRET").unwrap();
+    let mut root = profile(
+        "redis",
+        env::var("OPSHUB_FIXTURE_REDIS").unwrap().parse().unwrap(),
+    );
+    root.database = "0".into();
+    let id = svc.db.insert(&root, None).unwrap();
+    let child = svc.db.scoped(&format!("{id}/1")).unwrap().0;
+    let (mut conn, _lease) = adapters::redis_connection(&svc, &child, &pass)
+        .await
+        .unwrap();
+    redis::cmd("SET")
+        .arg("fixture:db1")
+        .arg("test")
+        .arg("EX")
+        .arg(60)
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    for p in [&child, &root] {
+        let r = adapters::redis_request(&svc, p, &pass, "catalog", "")
+            .await
+            .unwrap();
+        assert_eq!(r["redisCounts"]["1"], 1);
+        assert_eq!(r["redisCounts"]["0"], 0);
+        assert_eq!(r["databases"][1], "1");
+        assert_eq!(
+            r["objects"].as_array().unwrap().len(),
+            usize::from(p.database == "1")
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "仅通过 tests/member-fixture.sh 启动的隔离容器执行"]
+async fn member_document_cycle() {
+    let svc = service();
+    svc.db.init().unwrap();
+    svc.db.init_bin().unwrap();
+    svc.bin.vault.init_key(&[27; 32]).unwrap();
+    let pass = env::var("OPSHUB_FIXTURE_SECRET").unwrap();
+    let mut p = profile(
+        "redis",
+        env::var("OPSHUB_FIXTURE_REDIS").unwrap().parse().unwrap(),
+    );
+    p.database = "0".into();
+    let id = svc.db.insert(&p, None).unwrap();
+    svc.sessions
+        .lock()
+        .unwrap()
+        .insert(id.clone(), pass.clone());
+    let (mut conn, _lease) = adapters::redis_connection(&svc, &p, &pass).await.unwrap();
+    for (kind, cmd, key, before, after) in [
+        ("hash", "HSET", "field", "old", "new"),
+        ("list", "RPUSH", "0", "old", "new"),
+        ("set", "SADD", "old", "old", "new"),
+        ("zset", "ZADD", "member", "1", "2.5"),
+    ] {
+        let name = format!("fixture:{kind}");
+        let mut init = redis::cmd(cmd);
+        init.arg(&name);
+        if kind == "hash" {
+            init.arg(key);
+        }
+        init.arg(before);
+        if kind == "zset" {
+            init.arg(key);
+        }
+        init.query_async::<i64>(&mut conn).await.unwrap();
+        redis::cmd("EXPIRE")
+            .arg(&name)
+            .arg(120)
+            .query_async::<i64>(&mut conn)
+            .await
+            .unwrap();
+        let expires = redis::cmd("PEXPIRETIME")
+            .arg(&name)
+            .query_async::<i64>(&mut conn)
+            .await
+            .unwrap();
+        let page = redis_value::content(&mut conn, &name, 0, kind)
+            .await
+            .unwrap();
+        let change = || {
+            serde_json::from_value(json!({"kind":kind,"name":name,"key":key,"before":before,"after":after,"expires":expires,"revision":page["revision"]})).unwrap()
+        };
+        svc.change_member(&id, change(), &pass).await.unwrap();
+        let item = svc.list_copies().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(svc.change_member(&id, change(), &pass).await.is_err());
+        svc.recover(&item, true).await.unwrap();
+        assert_eq!(
+            redis_value::content(&mut conn, &name, 0, kind)
+                .await
+                .unwrap()["rows"],
+            page["rows"]
+        );
+        assert_eq!(
+            expires,
+            redis::cmd("PEXPIRETIME")
+                .arg(&name)
+                .query_async::<i64>(&mut conn)
+                .await
+                .unwrap()
+        );
+    }
+    for mode in ["keys", "slow", "commandstats", "memory"] {
+        let reply = svc.run(&p, &pass, "redis_inspect", mode).await.unwrap();
+        assert!(reply["rows"].is_array());
+        if mode == "keys" {
+            assert_eq!(reply["count"], 4);
+            assert_eq!(reply["ttl"][2], 4);
+        }
+    }
+    for kind in ["string", "hash", "set", "list", "zset"] {
+        let src = format!("create:{kind}");
+        let dst = format!("copy:{kind}");
+        let mut o = json!({"source":src,"destination":src,"kind":kind,"member":"2","value":"foo","ttl":3600});
+        use crate::redis_keys::{describe, run};
+        for action in ["redis_create", "redis_copy", "redis_rename", "redis_expire"] {
+            if action == "redis_copy" {
+                o["destination"] = json!(dst)
+            }
+            if action == "redis_rename" {
+                o["destination"] = json!(format!("renamed:{kind}"));
+                o["source"] = json!(dst)
+            }
+            if action == "redis_expire" {
+                o["source"] = o["destination"].clone();
+                o["ttl"] = json!(900);
+            }
+            describe(&p, action, &o).unwrap();
+            let plan = run(&mut conn, action, &o, true).await.unwrap();
+            o["revision"] = plan["revision"].clone();
+            run(&mut conn, action, &o, false).await.unwrap();
+            assert!(run(&mut conn, action, &o, false).await.is_err());
+        }
+    }
+    let mut p = profile(
+        "mongo",
+        env::var("OPSHUB_FIXTURE_MONGO").unwrap().parse().unwrap(),
+    );
+    p.username = "fixture".into();
+    let id = svc.db.insert(&p, None).unwrap();
+    svc.sessions
+        .lock()
+        .unwrap()
+        .insert(id.clone(), pass.clone());
+    let db = adapters::mongo_database(&p, &pass).await.unwrap();
+    // 独占的临时实例使用固定名称，随机长数字串会被敏感字段规则拦截。
+    let name = "fixture_items".to_owned();
+    db.create_collection(&name).await.unwrap();
+    let read = || adapters::mongo_request(&p, &pass, "query", &name);
+    let change = |op: &str, raw: &str, old: &str, after: &str| {
+        serde_json::from_value(
+            json!({"collection":name,"operation":op,"identity":raw,"before":old,"after":after}),
+        )
+        .unwrap()
+    };
+    svc.change_doc(&id, change("insert", "", "", r#"{"item":"first"}"#), &pass)
+        .await
+        .unwrap();
+    for options in [
+        json!({"name":name,"field":"item","index":"fixture_compound","direction":1,"extra":[{"field":"category","direction":-1}],"unique":true}),
+        json!({"name":name,"field":"due","index":"fixture_expiry","direction":1,"ttl":300,"disposable":true}),
+    ] {
+        crate::database_admin::change_index(&db, "create_index", &options)
+            .await
+            .unwrap();
+    }
+    let mut options = json!({"name":name,"field":"item","index":"fixture_item","direction":1});
+    crate::database_admin::change_index(&db, "create_index", &options)
+        .await
+        .unwrap();
+    for mode in ["aggregate", "explain", "stats", "indexes"] {
+        let text=json!({"mode":mode,"name":name,"pipeline":r#"[{"$match":{"item":"first"}},{"$project":{"item":1,"_id":0}}]"#}).to_string();
+        let result = svc.run(&p, &pass, "mongo_inspect", &text).await.unwrap();
+        let rows = result["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{mode}");
+        if mode == "indexes" {
+            let index = rows.iter().find(|row| row[0] == "fixture_item").unwrap();
+            assert_eq!(index[3], true);
+            assert!(rows.iter().any(|r| r[0] == "fixture_compound"
+                && r[2] == true
+                && r[3] == false
+                && r[1].as_str().unwrap().contains("category")));
+            assert!(rows
+                .iter()
+                .any(|r| r[0] == "fixture_expiry" && r[4] == 300 && r[3] == false));
+            assert_eq!(rows.iter().find(|row| row[0] == "_id_").unwrap()[3], false);
+            assert!(
+                crate::database_admin::change_index(&db, "drop_index", &options)
+                    .await
+                    .is_err()
+            );
+            options["keys"] = index[1].clone();
+            crate::database_admin::change_index(&db, "drop_index", &options)
+                .await
+                .unwrap();
+        }
+    }
+    let inserted = read().await.unwrap();
+    let raw = inserted["mongoIds"][0].as_str().unwrap();
+    let old = inserted["rows"][0][1].as_str().unwrap();
+    let update = || change("replace", raw, old, r#"{"item":"second"}"#);
+    svc.change_doc(&id, update(), &pass).await.unwrap();
+    assert!(svc.change_doc(&id, update(), &pass).await.is_err());
+    let updated = read().await.unwrap();
+    svc.change_doc(
+        &id,
+        change("delete", raw, updated["rows"][0][1].as_str().unwrap(), ""),
+        &pass,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read().await.unwrap()["rows"], json!([]));
+    for expected in [updated["rows"].clone(), inserted["rows"].clone(), json!([])] {
+        let item = svc.list_copies().unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        svc.recover(&item, true).await.unwrap();
+        assert_eq!(read().await.unwrap()["rows"], expected);
+    }
 }

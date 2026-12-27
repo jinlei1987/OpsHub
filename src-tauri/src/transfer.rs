@@ -22,6 +22,9 @@ pub struct Plan {
     data: Value,
 }
 impl Plan {
+    pub fn destination_id(&self) -> Option<uuid::Uuid> {
+        uuid::Uuid::parse_str(crate::scope::root(&self.request.destination)).ok()
+    }
     pub fn uses(&self, id: &str) -> bool {
         crate::scope::root(&self.request.source) == id
             || crate::scope::root(&self.request.destination) == id
@@ -123,6 +126,7 @@ impl Service {
             .as_ref()
             .filter(|p| !p.expired() && p.token == token)
             .ok_or(EXPIRED)?;
+        self.db.scoped(&plan.request.destination)?.0.writable()?;
         let (dst, known) = self.endpoint(&plan.request.destination)?;
         if password.trim().is_empty() || password != known {
             return Err("目标连接密码不正确，未执行传输".into());

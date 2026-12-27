@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, computed, watch } from "vue";
 import {
   Modal as AModal,
   InputPassword as AInputPassword,
@@ -9,7 +9,12 @@ import { api } from "../api/client";
 import { mask } from "../api/privacy";
 import { useWorkspace } from "../stores/workspace";
 interface Detail {
-  page?: { rows: string[]; next: string };
+  page?: {
+    revision?: string;
+    entries?: (string[] | null)[];
+    rows: string[];
+    next: string;
+  };
   kind: string;
   size: number;
   expires: number;
@@ -26,6 +31,38 @@ const ws = useWorkspace(),
   busy = ref(false),
   review = ref(false),
   problem = ref("");
+const cursorStart = ref("0"),
+  member = ref<{ key: string; before: string }>(),
+  originId = ref("");
+const type = computed(() => detail.value?.kind.split(" ")[0] || "");
+const valid = computed(
+  () =>
+    member.value &&
+    draft.value !== member.value.before &&
+    (type.value !== "zset" ||
+      (draft.value.trim() !== "" && Number.isFinite(Number(draft.value)))),
+);
+function selectMember(cells: string[], index: number) {
+  const pair = cells.length === 2;
+  const before = cells[pair ? 1 : 0];
+  member.value = {
+    key:
+      type.value === "list"
+        ? String(BigInt(cursorStart.value) + BigInt(index))
+        : cells[0],
+    before,
+  };
+  draft.value = before;
+}
+watch(
+  () => ws.active,
+  () => {
+    detail.value = undefined;
+    member.value = undefined;
+    password.value = draft.value = "";
+    review.value = false;
+  },
+);
 function close() {
   if (busy.value) return;
   password.value = "";
@@ -34,7 +71,8 @@ function close() {
     review.value = false;
     return;
   }
-  detail.value = undefined;
+  if (member.value) member.value = undefined;
+  else detail.value = undefined;
   draft.value = "";
 }
 async function show(key: string, cursor = "0") {
@@ -50,6 +88,9 @@ async function show(key: string, cursor = "0") {
     if (ws.tab !== origin) return;
     if (data.value !== null && mask(data.value) !== data.value)
       data.value = null;
+    originId.value = origin.id;
+    member.value = undefined;
+    cursorStart.value = cursor;
     name.value = key;
     detail.value = data;
     draft.value = data.value ?? "";
@@ -63,8 +104,10 @@ async function show(key: string, cursor = "0") {
 }
 async function submit() {
   const d = detail.value;
-  if (!d || busy.value) return;
-  if (d.value === null) {
+  if (!d || busy.value || ws.current.id !== originId.value) return;
+  if (member.value) {
+    if (!valid.value) return;
+  } else if (d.value === null) {
     close();
     return;
   }
@@ -75,26 +118,35 @@ async function submit() {
   busy.value = true;
   problem.value = "";
   try {
-    await api("redis_update", {
-      id: ws.current.id,
+    await api(member.value ? "redis_member_update" : "redis_update", {
+      id: originId.value,
       password: password.value,
-      change: {
-        name: name.value,
-        before: d.value,
-        after: draft.value,
-        expires: d.expires,
-        seconds:
-          mode.value === "keep"
-            ? 0
-            : mode.value === "persist"
-              ? -1
-              : seconds.value,
-      },
+      change: member.value
+        ? {
+            ...member.value,
+            kind: type.value,
+            name: name.value,
+            expires: d.expires,
+            after: draft.value,
+            revision: d.page?.revision ?? "",
+          }
+        : {
+            name: name.value,
+            before: d.value,
+            after: draft.value,
+            expires: d.expires,
+            seconds:
+              mode.value === "keep"
+                ? 0
+                : mode.value === "persist"
+                  ? -1
+                  : seconds.value,
+          },
     });
     detail.value = undefined;
     draft.value = "";
     message.success("已更新，原值保留 7 天");
-    ws.invalidate(ws.current.id);
+    ws.invalidate(originId.value);
   } catch (e) {
     problem.value = String(e);
   } finally {
@@ -115,14 +167,25 @@ defineExpose({ show });
     @ok="submit"
     :confirm-loading="busy"
     :ok-text="
-      detail?.value === null ? '完成' : review ? '验证密码并更新' : '预览修改'
+      member
+        ? review
+          ? '验证密码并更新'
+          : '预览修改'
+        : detail?.value === null
+          ? '完成'
+          : review
+            ? '验证密码并更新'
+            : '预览修改'
     "
     :ok-button-props="{
-      disabled: review
-        ? !password
-        : mode === 'change' && (!Number.isSafeInteger(seconds) || seconds < 1),
+      disabled: member
+        ? !valid || (review && !password)
+        : review
+          ? !password
+          : mode === 'change' &&
+            (!Number.isSafeInteger(seconds) || seconds < 1),
     }"
-    :cancel-text="review ? '返回' : '取消'"
+    :cancel-text="review || member ? '返回' : '取消'"
   >
     <template v-if="detail"
       ><b
@@ -130,11 +193,51 @@ defineExpose({ show });
         {{ mask(name) }}</b
       >
       <p>
-        {{ detail.kind }} · {{ detail.size }} 字节 ·
+        {{ detail.page ? type : detail.kind }} · {{ detail.size }} 字节 ·
         {{ detail.ttl === -1 ? "永久" : "读取时剩余 " + detail.ttl + " ms" }}
       </p>
-      <template v-if="detail.page">
-        <pre>{{ detail.page.rows.join("\n") }}</pre>
+      <template v-if="member">
+        <p>
+          {{ type === "list" ? "索引" : type === "hash" ? "字段" : "成员" }} ·
+          {{ member.key }}
+        </p>
+        <template v-if="review">
+          <pre
+            >{{ JSON.stringify(member.before) }} → {{
+              mask(JSON.stringify(draft))
+            }}</pre>
+          <p>保留原到期时间。提交前加密备份，成员冲突时停止。</p>
+          <a-input-password
+            v-model:value="password"
+            autocomplete="new-password"
+            placeholder="当前连接密码"
+          />
+        </template>
+        <template v-else
+          ><label
+            >{{ type === "zset" ? "新分数" : type === "set" ? "新成员" : "新值"
+            }}<textarea
+              aria-label="Redis 成员值"
+              v-model="draft"
+              maxlength="4096"
+              rows="5"
+            /></label
+        ></template>
+      </template>
+      <template v-else-if="detail.page">
+        <div class="members">
+          <div v-for="(cells, i) in detail.page.entries" :key="i">
+            <span>{{ cells ? cells.join(" · ") : "******" }}</span>
+            <button
+              v-if="cells"
+              @click="selectMember(cells, i)"
+              :disabled="busy"
+            >
+              编辑
+            </button>
+          </div>
+        </div>
+        <pre v-if="!detail.page.entries">{{ detail.page.rows.join("\n") }}</pre>
         <button @click="show(name)">首页</button
         ><button
           v-if="detail.page.next !== '0'"
@@ -184,6 +287,23 @@ defineExpose({ show });
   </a-modal>
 </template>
 <style scoped>
+.members {
+  max-height: 40vh;
+  overflow: auto;
+}
+.members div {
+  display: flex;
+  gap: var(--gap);
+  align-items: center;
+  padding: var(--gap);
+  border-bottom: 1px solid var(--line);
+}
+.members span {
+  flex: 1;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 textarea,
 select,
 input,

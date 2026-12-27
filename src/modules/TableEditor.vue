@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ValueSearch from "./value-search.vue";
 import CellDiff from "../components/cell-diff.vue";
 import { targetLabel } from "../api/client";
 import { computed, ref } from "vue";
@@ -16,6 +17,7 @@ import { mask } from "../api/privacy";
 import { useWorkspace } from "../stores/workspace";
 const ws = useWorkspace();
 const result = computed(() => ws.tab?.result);
+const choosing = ref(false);
 const titles = {
   cell: "编辑单元格",
   rename: "重命名字段",
@@ -114,6 +116,7 @@ function editCell(i: number, j: number, nil = false) {
   const r = result.value,
     f = r?.fields?.[j];
   if (!r || !f || !canEdit(i, j) || (nil && !f.nullable)) return;
+  choosing.value = false;
   const old = r.rows[i][j];
   const keys = Object.fromEntries(
     r.fields!.flatMap((field, k) =>
@@ -251,7 +254,28 @@ async function submit() {
       <p v-if="draft.kind === 'add'">
         新字段允许 NULL。回收站保留原结构，不会自动删除新增字段。
       </p>
-      <template v-if="!plan">
+      <template v-if="!plan"
+        ><template
+          v-if="
+            draft.kind === 'cell' && ws.tab?.object && ws.tab.view === 'data'
+          "
+          ><button :disabled="busy" @click="choosing = !choosing">
+            {{ choosing ? "收起关联表" : "从关联表选择" }}</button
+          ><ValueSearch
+            v-if="choosing && !busy"
+            :db="ws.current"
+            :source="ws.tab.object"
+            :field="draft.column"
+            @pick="
+              (v) => {
+                if (draft) {
+                  draft.nil = false;
+                  draft.value = v;
+                  choosing = false;
+                }
+              }
+            "
+        /></template>
         <div v-if="draft.kind === 'cell'" class="op-line">
           <b>{{ draft.column }}</b><span class="spacer" />
           <a-checkbox

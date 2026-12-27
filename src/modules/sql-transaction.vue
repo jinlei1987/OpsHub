@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import {
+  Modal,
   Modal as AModal,
   InputPassword as AInputPassword,
 } from "ant-design-vue";
@@ -13,6 +14,23 @@ watch(
   () => ws.approval,
   () => (pass.value = ""),
 );
+function rewind(n: number) {
+  const t = ws.tab;
+  Modal.confirm({
+    title: "回到保存点 " + n + "？",
+    content: mask(
+      ws.current.profile.name +
+        " / " +
+        ws.current.profile.database +
+        " · 之后的修改和保存点将丢弃，事务仍保持打开。",
+    ),
+    okText: "核对回滚范围",
+    cancelText: "取消",
+    onOk: () => {
+      if (t === ws.tab && t?.manual) void ws.transaction("rewind", String(n));
+    },
+  });
+}
 function cancel() {
   if (ws.approval?.tab.running) return;
   if (ws.approval?.plan) void ws.transaction("discard");
@@ -22,6 +40,25 @@ function cancel() {
 <template>
   <div class="tx-tools">
     <template v-if="ws.tab?.manual"
+      ><button
+        :disabled="!!ws.tab.running || (ws.tab.points || 0) >= 32"
+        @click="ws.transaction('mark')"
+      >
+        保存点 ＋
+      </button>
+      <select
+        v-if="ws.tab.points"
+        aria-label="局部回滚"
+        :disabled="!!ws.tab.running"
+        @change="
+          rewind(Number(($event.target as HTMLSelectElement).value));
+          ($event.target as HTMLSelectElement).value = '';
+        "
+      >
+        <option value="">局部回滚</option>
+        <option v-for="n in ws.tab.points" :value="n" :key="n">
+          保存点 {{ n }}
+        </option></select
       ><button :disabled="!!ws.tab.running" @click="ws.requestCommit">
         提交
       </button>
@@ -65,7 +102,9 @@ function cancel() {
         <span
           >{{
             ws.approval.plan && ws.approval.tab.manual
-              ? "执行后等待手动提交。取消系统确认或执行失败将回滚整个事务。"
+              ? ws.approval.tab.points
+                ? "语句出错时尝试只撤销本条。取消系统确认或连接中断会回滚整个事务。"
+                : "执行后等待手动提交。取消系统确认或执行失败将回滚整个事务。"
               : "确认后直接提交。"
           }}直接 SQL 不进入回收站，请提前备份。</span
         >

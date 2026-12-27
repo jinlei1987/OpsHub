@@ -1,5 +1,12 @@
 //! 文件选择和预览凭证均留在本地，WebView 不能传入路径或可执行命令。
+pub(crate) mod history;
 mod native;
+pub(crate) mod schedule;
+struct Scheduled {
+    dest: PathBuf,
+    project: String,
+    profile: Value,
+}
 use crate::{adapters, model::Profile, service::Service};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,6 +40,7 @@ struct Plan {
     digest: String,
     format: Option<String>,
     summary: String,
+    drill: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,6 +60,8 @@ pub struct Request {
     token: String,
     #[serde(default)]
     remote: bool,
+    #[serde(default)]
+    drill: bool,
 }
 struct Output {
     temp: PathBuf,
@@ -111,6 +121,7 @@ pub async fn database_backup(
     ) || (action != "list" && !(8..=256).contains(&request.passphrase.chars().count()))
         || (action == "backup" && !matches!(request.mode.as_str(), "data" | "schema" | "both"))
         || (request.remote && action != "native")
+        || (request.drill && !matches!(action, "preview" | "restore"))
         || request.job.is_empty()
     {
         return Err(INVALID.into());
@@ -134,14 +145,22 @@ pub async fn database_backup(
     let result = tokio::select! {
         _=rx=>Err(interrupted(CANCEL)),
         _=tokio::time::sleep(Duration::from_secs(if action=="list"{60}else{14400}))=>Err(interrupted("任务超时")),
-        result=run(&service,&jobs,&request,progress)=>result,
+        result=run(&service,&jobs,&request,progress,None)=>result,
     };
+    if matches!(action, "backup" | "native")
+        && result.is_err()
+        && result.as_ref().err().is_some_and(|v| v != CANCEL)
+    {
+        if let Ok(p) = service.db.owner(crate::scope::root(&request.id)) {
+            let _ = history::record(&service, &p, &request.id, false, None);
+        }
+    }
     *jobs.active.lock().unwrap() = None;
     crate::audit(&format!("database_{action}"), id, result.is_ok());
     result
 }
 
-async fn confirm(message: String) -> Result<()> {
+pub(crate) async fn confirm(message: String) -> Result<()> {
     if rfd::AsyncMessageDialog::new()
         .set_title("OpsHub · 请确认目标")
         .set_description(message)
@@ -160,20 +179,33 @@ async fn run(
     jobs: &Jobs,
     r: &Request,
     progress: Channel<Value>,
+    scheduled: Option<Scheduled>,
 ) -> Result<Value> {
     let action = r.action.as_str();
     let (p, password) = {
         let _credentials = service.credentials.lock().unwrap();
         service.endpoint(&r.id)?
     };
-    let mut payload =
-        json!({"action":action,"passphrase":r.passphrase,"tables":r.tables,"mode":r.mode});
+    if action == "restore" {
+        p.writable()?;
+    }
+    if r.drill
+        && (!matches!(p.env.as_str(), "local" | "dev") || !p.database.starts_with("opshub_drill_"))
+    {
+        return Err("演练仅允许本地或测试环境专用的 opshub_drill_ 前缀空库".into());
+    }
+    let mut payload = json!({"drill":r.drill,"action":action,"passphrase":r.passphrase,"tables":r.tables,"mode":r.mode});
     let mut output = None;
     let mut path = PathBuf::new();
-    let mut plan = jobs.plan.lock().unwrap().take();
+    let mut plan = if scheduled.is_none() {
+        jobs.plan.lock().unwrap().take()
+    } else {
+        None
+    };
     if matches!(action, "restore" | "extract") {
         let prev = plan.take().ok_or(STALE)?;
-        if prev.id != r.id
+        if prev.drill != r.drill
+            || prev.id != r.id
             || prev.profile != json!(p)
             || prev.token != r.token
             || prev.at.elapsed() > Duration::from_secs(300)
@@ -191,7 +223,7 @@ async fn run(
             if password.is_empty() || password != r.password {
                 return Err("目标数据库密码验证失败，请重新预览".into());
             }
-            confirm(format!("恢复到 {} / {} （{}）\n{}\n请确认目标。操作可能新建表或写入空表，不会自动删除已建对象。",p.name,p.database,p.env,prev.summary)).await?;
+            confirm(format!("{}恢复到 {} / {} （{}）\n{}\n请确认目标。操作可能新建表或写入空表，不会自动删除已建对象。",if r.drill {"隔离演练，实际写入并保留结果 · "} else {""},p.name,p.database,p.env,prev.summary)).await?;
         }
     } else if matches!(action, "preview" | "inspect") {
         let ext = if action == "preview" {
@@ -209,6 +241,14 @@ async fn run(
         if !path.is_file() {
             return Err(INVALID.into());
         }
+    } else if let Some(task) = &scheduled {
+        if action != "backup"
+            || json!(p) != task.profile
+            || service.db.owner(crate::scope::root(&r.id))? != task.project
+        {
+            return Err(STALE.into());
+        }
+        output = Some(Output::new(task.dest.clone())?);
     } else if action != "list" {
         if r.remote {
             let route = p.tunnel.as_ref().ok_or("请先配置并验证 SSH 隧道")?;
@@ -270,6 +310,14 @@ async fn run(
         None
     };
     payload["format"] = json!(if p.kind == "mysql" { "sql" } else { "dump" });
+    if let Some(task) = &scheduled {
+        crate::project_keys::guard(&task.project)?;
+        if service.db.owner(crate::scope::root(&r.id))? != task.project
+            || json!(service.db.scoped(&r.id)?.0) != task.profile
+        {
+            return Err(STALE.into());
+        }
+    }
     let mut child = adapters::java(&service.root, driver.as_deref(), "dev.datahub.jdbc.Backup")?
         .spawn()
         .map_err(|_| "未能启动内置 Java 服务")?;
@@ -309,6 +357,7 @@ async fn run(
             result["rows"]
         );
         *jobs.plan.lock().unwrap() = Some(Plan {
+            drill: r.drill,
             token: token.clone(),
             at: Instant::now(),
             id: r.id.clone(),
@@ -322,7 +371,14 @@ async fn run(
     }
     result.as_object_mut().ok_or(FAILED)?.remove("digest");
     if let Some(out) = output {
-        out.publish()?
+        if let Some(task) = &scheduled {
+            crate::project_keys::guard(&task.project)?;
+        }
+        if matches!(action, "backup" | "native") {
+            history::publish(service, r, &out, scheduled.is_some()).await?
+        } else {
+            out.publish()?
+        }
     }
     Ok(result)
 }
@@ -341,6 +397,7 @@ pub(crate) async fn check_tunnel_catalog(service: &Service, p: &Profile, secret:
         &Jobs::default(),
         &request,
         Channel::new(|_| Ok(())),
+        None,
     )
     .await
     .unwrap();

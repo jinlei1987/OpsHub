@@ -14,6 +14,20 @@ public final class SqlSession {
 
     private record Preview(String sql, WriteStatement operation, List<String> versions) {}
 
+    private final List<Savepoint> points = new ArrayList<>();
+    private Object savepoint(String action, String index) throws SQLException {
+        require(manual && pending == null, "请先结束预览并开启事务");
+        if (action.equals("mark")) {
+            require(points.size() < 32, "最多 32 个保存点");
+            points.add(db.setSavepoint("opshub_" + (points.size() + 1)));
+        } else {
+            require(index.matches("[1-9][0-9]?") && Integer.parseInt(index) <= points.size(), "保存点失效");
+            int n = Integer.parseInt(index);
+            db.rollback(points.get(n - 1));
+            points.subList(n, points.size()).clear();
+        }
+        return Map.of("points", points.size());
+    }
     private Preview pending;
     private final Connection db;
     private final Target target;
@@ -48,10 +62,31 @@ public final class SqlSession {
         return page;
     }
 
+    // PostgreSQL 语句出错后需要先恢复事务。单独的内部保存点只撤销失败语句，
+    // 保留用户建立保存点之后已经成功的写入，局部回滚仍由用户确认。
+    private Object perform(JsonNode request) throws SQLException {
+        String action = request.path("action").asText();
+        if (!manual || points.isEmpty() || !Set.of("query", "preview", "apply").contains(action))
+            return step(request);
+        closeCursor();
+        var guard = db.setSavepoint("opshub_statement");
+        try {
+            return step(request);
+        } catch (SQLException | IllegalArgumentException ex) {
+            closeCursor();
+            pending = null;
+            db.rollback(guard);
+            return Map.of("recovered", true);
+        } finally {
+            db.releaseSavepoint(guard);
+        }
+    }
+
     private Object step(JsonNode req) throws SQLException {
         String action = req.path("action").asText(), sql = req.path("sql").asText().strip();
         if (!action.equals("next")) closeCursor();
         switch (action) {
+            case "mark", "rewind": return savepoint(action, sql);
             case "begin":
                 return Map.of("manual", true);
             case "rollback":
@@ -128,7 +163,7 @@ public final class SqlSession {
                 try {
                     for (String line; (line = input.readLine()) != null; ) {
                         var request = JSON.readTree(line);
-                        var answer = session.step(request);
+                        var answer = session.perform(request);
                         out.println(JSON.writeValueAsString(answer));
                         out.flush();
                         if (out.checkError()) break;

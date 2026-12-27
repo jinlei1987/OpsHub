@@ -43,11 +43,29 @@ pub fn check_target(p: &Profile, name: &str) -> Result<()> {
     p.validate()
 }
 impl Service {
+    pub(crate) fn stage_change(&self, id: &str, snap: &Snapshot) -> Result<String> {
+        let item = uuid::Uuid::new_v4().to_string();
+        let identity = format!("{id}:{item}");
+        let encrypted = self.bin.vault.seal(&identity, snap)?;
+        self.db.stage(&item, id, &encrypted)?;
+        let (owner, blob) = self.db.read_copy(&item)?;
+        let data = self.bin.vault.open(&identity, blob)?;
+        if owner != id
+            || snap.edit != data.edit
+            || snap.value != data.value
+            || snap.name != data.name
+            || snap.ttl != data.ttl
+        {
+            return Err("无法验证备份".into());
+        }
+        Ok(item)
+    }
     pub(crate) async fn verified(
         &self,
         p: &Profile,
         password: &str,
     ) -> Result<(MultiplexedConnection, Option<crate::ops::tunnel::Lease>)> {
+        p.writable()?;
         let (mut conn, lease) = redis_connection(self, p, password).await.map_err(|e| {
             if p.bastion.is_some() || p.tunnel.is_some() {
                 e
@@ -65,7 +83,7 @@ impl Service {
     }
     pub async fn guarded_delete(&self, id: &str, name: &str, password: &str) -> Result<()> {
         let _lock = self.bin.lock.try_lock().map_err(|_| "已有回收操作进行中")?;
-        let (p, remember) = self.db.get(id)?;
+        let (p, remember) = self.db.scoped(id)?;
         check_target(&p, name)?;
         let known = self.session_secret(id, remember)?;
         if password.trim().is_empty() || password != known {
@@ -138,7 +156,22 @@ impl Service {
             return self.db.finish(item, false);
         }
         let (id, data) = self.db.read_copy(item)?;
+        self.db.scoped(&id)?.0.writable()?;
         let copy = self.bin.vault.open(&format!("{id}:{item}"), data)?;
+        if copy
+            .edit
+            .as_ref()
+            .is_some_and(|e| e["kind"] == "mongoDocument")
+        {
+            return self.restore_doc(&id, item, copy).await;
+        }
+        if copy
+            .edit
+            .as_ref()
+            .is_some_and(|e| e["kind"] == "redisMember")
+        {
+            return self.restore_member(&id, item, copy).await;
+        }
         if copy
             .edit
             .as_ref()
@@ -152,7 +185,7 @@ impl Service {
             }
             return self.restore_edit(item, &id, payload).await;
         }
-        let (p, remember) = self.db.get(&id)?;
+        let (p, remember) = self.db.scoped(&id)?;
         check_target(&p, &copy.name)?;
         let pass = self
             .session_secret(&id, remember)
@@ -182,6 +215,13 @@ impl Service {
                 .map(|s| {
                     if let Some(change) = s.edit {
                         row["kind"] = change["kind"].clone();
+                        if row["kind"] == "mongoDocument" {
+                            row["diff"] = serde_json::json!([match change["operation"].as_str() {
+                                Some("insert") => "撤销新增，将删除标识和内容仍一致的文档",
+                                Some("delete") => "恢复被删除的文档，同名标识已存在时停止",
+                                _ => "恢复原文档，当前内容有变化时停止",
+                            }]);
+                        }
                         if row["kind"] == "transfer" {
                             row["count"] =
                                 serde_json::json!(change["data"]["rows"].as_array().map(Vec::len))
@@ -192,8 +232,8 @@ impl Service {
                                     let Some(text) = v.as_str() else {
                                         return "NULL".into();
                                     };
-                                    if !crate::redis_value::safe(key)
-                                        || !crate::redis_value::safe(text)
+                                    if !crate::privacy::safe_text(key)
+                                        || !crate::privacy::safe_text(text)
                                         || text.len() > 96
                                         || text.starts_with(['[', '{'])
                                     {

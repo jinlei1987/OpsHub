@@ -37,14 +37,37 @@ impl Service {
                     | "browse"
                     | "metadata"
                     | "diagnostic"
+                    | "directory"
+                    | "schema_snapshot"
+                    | "capacity"
+                    | "grants"
+                    | "relations"
+                    | "import_check"
+                    | "programs"
                     | "estimate"
                     | "mongo_page"
                     | "mongo_indexes"
+                    | "redis_scan"
+                    | "redis_inspect"
+                    | "mongo_inspect"
             )
-            || (matches!(action, "mongo_page" | "mongo_indexes") && p.kind != "mongo")
+            || (matches!(action, "redis_scan" | "redis_inspect") && p.kind != "redis")
+            || (matches!(action, "mongo_page" | "mongo_indexes" | "mongo_inspect")
+                && p.kind != "mongo")
             || (matches!(
                 action,
-                "browse" | "metadata" | "diagnostic" | "estimate" | "script"
+                "browse"
+                    | "metadata"
+                    | "diagnostic"
+                    | "directory"
+                    | "schema_snapshot"
+                    | "capacity"
+                    | "grants"
+                    | "relations"
+                    | "import_check"
+                    | "programs"
+                    | "estimate"
+                    | "script"
             ) && !matches!(p.kind.as_str(), "postgres" | "mysql"))
             || (action == "describe"
                 && (!matches!(p.kind.as_str(), "mysql" | "postgres")

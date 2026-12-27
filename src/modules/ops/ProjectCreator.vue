@@ -3,6 +3,8 @@ import { ref } from "vue";
 import { Input as AInput, Modal as AModal } from "ant-design-vue";
 import {
   unlocked,
+  showRecovery,
+  type ProjectSaveResult,
   checkPassword,
   passwordHint,
 } from "../../api/project-access";
@@ -27,7 +29,7 @@ async function create() {
   pending.value = true;
   error.value = "";
   try {
-    const id = await api<string>("project_save", {
+    const { id, recovery } = await api<ProjectSaveResult>("project_save", {
       name: title,
       id: "",
       password: password.value,
@@ -35,6 +37,8 @@ async function create() {
     if (!id) throw Error("未取得项目编号，请刷新项目列表");
     if (!hub.hasProject(id)) hub.state.projects.push({ id, name: title });
     unlocked.add(id);
+    password.value = again.value = "";
+    if (recovery) await showRecovery(id, { mode: "receipt", token: recovery });
     hub.projectPrompt = undefined;
     prompt.next(id);
   } catch (e) {

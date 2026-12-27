@@ -111,6 +111,8 @@ test("手动事务预览、验证与回滚都使用当前标签", async ({ page 
             const r = args.request;
             actions.push(r.action);
             tabs.add(r.tab);
+            if (r.action === "mark" || r.action === "rewind")
+              return { points: 1 };
             if (r.action === "preview")
               return {
                 verb: "UPDATE",
@@ -146,10 +148,24 @@ test("手动事务预览、验证与回滚都使用当前标签", async ({ page 
   await expect(page.locator(".tx-review")).toContainText("预计影响 1 行");
   await page.getByPlaceholder("输入当前数据库密码").fill("fake");
   await page.getByText("继续执行").click();
-  await page.locator(".tx-tools").getByText("回滚").click();
+  await page.locator(".tx-tools").getByText("保存点 ＋").click();
+  await page.getByLabel("局部回滚").selectOption("1");
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  await expect(page.locator(".ant-modal-confirm")).toHaveCount(0);
+  await page.getByLabel("局部回滚").selectOption("1");
+  await page.getByText("核对回滚范围", { exact: true }).click();
+  await page.locator(".tx-tools").getByText("回滚", { exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => (window as any).actions))
-    .toEqual(["begin", "query", "preview", "apply", "rollback"]);
+    .toEqual([
+      "begin",
+      "query",
+      "preview",
+      "apply",
+      "mark",
+      "rewind",
+      "rollback",
+    ]);
   expect(await page.evaluate(() => (window as any).tabs.size)).toBe(1);
 });
 test("全量 CSV 跨过一万行，单份表头、脱敏及公式保护", async ({ page }) => {

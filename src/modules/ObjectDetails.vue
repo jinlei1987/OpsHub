@@ -12,6 +12,7 @@ import {
   targetLabel,
   type Connection,
   type Field,
+  type Result,
 } from "../api/client";
 import { mask } from "../api/privacy";
 import {
@@ -99,7 +100,60 @@ async function show(c: Connection, o: string, action = "字段") {
     if (ticket === epoch) pending.value = false;
   }
 }
-defineExpose({ show });
+async function copyFields(c: Connection, source: string, destination: string) {
+  if (busy.value || !valid(destination)) return;
+  const ticket = ++epoch;
+  try {
+    const data = await api<Result>("execute", {
+      id: c.id,
+      requestId: crypto.randomUUID(),
+      action: "describe",
+      text: source,
+    });
+    if (ticket !== epoch || !ws.catalogs[c.id]) return;
+    const defs = data.definitions;
+    const reject = "源表含有无法完整转换的字段，请改用复制表结构 SQL";
+    if (
+      !data.design ||
+      data.object !== source ||
+      !defs?.length ||
+      !data.schemaVersion
+    )
+      throw Error(reject);
+    const fields = defs.map((f) => {
+      if (
+        f.locked ||
+        f.suffix ||
+        f.defaultMode === "special" ||
+        f.defaultMode === "null" ||
+        !fieldTypes(c.profile.kind === "mysql").includes(f.type) ||
+        data.fields?.find((v) => v.name === f.name)?.generated
+      )
+        throw Error(reject);
+      return {
+        ...newField(),
+        name: f.name,
+        type: f.type,
+        length: f.length ?? 128,
+        scale: f.scale ?? 2,
+        comment: f.comment || "",
+        nullable: f.nullable,
+        primary: f.primary,
+        defaultMode: f.defaultMode,
+        defaultValue: f.defaultValue || "",
+      };
+    });
+    await show(c, "");
+    if (c.profile.kind === "postgres" && source.includes("."))
+      namespace.value = source.split(".")[0];
+    items.value = fields;
+    target.value = destination;
+    message.info("已载入普通字段，请核对主键顺序、默认值与注释后再提交。");
+  } catch (e) {
+    message.error(mask(String(e)));
+  }
+}
+defineExpose({ show, copyFields });
 const items = ref([newField("id")]);
 const operation = ref("索引"),
   target = ref(""),

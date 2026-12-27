@@ -4,6 +4,23 @@ import { Segmented as ASegmented } from "ant-design-vue";
 import type { Sample } from "./docker-metrics";
 const props = defineProps<{ history: Sample[]; paused: boolean }>();
 defineEmits<{ pause: [] }>();
+const advice = computed(() => {
+  const rows = props.history.filter(
+    (p) => p.values[0] != null && p.memoryMiB !== null,
+  );
+  if (rows.length < 10) return "收集至少 10 次完整采样后显示建议";
+  const cores =
+    Math.ceil((Math.max(...rows.map((r) => r.values[0]!)) * 1.3) / 10) / 10;
+  const mem =
+    Math.ceil((Math.max(...rows.map((r) => r.memoryMiB!)) * 1.3) / 64) * 64;
+  return (
+    "按本次采样峰值预留 30% · CPU " +
+    Math.max(0.1, cores) +
+    " 核 · 内存 " +
+    Math.max(64, mem) +
+    " MiB。请用高峰负载复核，未修改限制。"
+  );
+});
 const range = ref("5 分钟"),
   cursor = ref<number>();
 const end = computed(() => props.history.at(-1)?.time || 0);
@@ -99,6 +116,7 @@ const charts = computed(() =>
         >{{ stamp(focus.time) }} · {{ rows.length }} 次采样</small
       >
     </div>
+    <p class="ops-note">资源建议 · {{ advice }}</p>
     <div class="meters">
       <section v-for="c in charts" :key="c.label">
         <small>{{ c.label }}</small><strong>{{

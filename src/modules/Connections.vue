@@ -1,20 +1,8 @@
 <script setup lang="ts">
-import { access, unlocked } from "../api/project-access";
-import { Modal as LockDialog, message as feedback } from "ant-design-vue";
-function lockAll() {
-  LockDialog.confirm({
-    title: "锁定全部项目？",
-    content:
-      "OpsHub 将重新启动，断开所有会话并清除已解锁的项目密钥。请先保存工作。",
-    okText: "锁定并重启",
-    cancelText: "取消",
-    onOk: () => api("project_lock").catch((e) => feedback.warning(String(e))),
-  });
-}
-function unlockCurrent(importing = false) {
-  access(hub.project, importing).catch((e) => feedback.warning(String(e)));
-}
+import RedisTree from "./redis-tree.vue";
+import ProjectMenu from "./ops/project-menu.vue";
 import BastionFields from "./BastionFields.vue";
+import DatabasePrograms from "./database-programs.vue";
 import ResourceFolder from "./ops/resource-folder.vue";
 import ProjectPicker from "./ops/ProjectPicker.vue";
 import { type Binding } from "../api/client";
@@ -74,7 +62,6 @@ import { useOps, icons, labels, type Asset } from "../stores/ops";
 import {
   FolderKanban,
   FolderPlus,
-  LockKeyhole,
   Bot,
   MessagesSquare,
   PanelsTopLeft,
@@ -111,6 +98,8 @@ watch(
 const menu = ref<InstanceType<typeof ContextMenu>>();
 const emit = defineEmits<{ transfer: [id: string, object: string] }>();
 const details = ref<InstanceType<typeof ObjectDetails>>();
+import ObjectSql from "./object-sql.vue";
+const objectSql = ref<InstanceType<typeof ObjectSql>>();
 import ObjectDetails from "./ObjectDetails.vue";
 import DatabaseBackup from "./database-backup.vue";
 const backup = ref<InstanceType<typeof DatabaseBackup>>();
@@ -120,7 +109,7 @@ const prefs = ref<
     { favorite?: boolean; folder?: string; color?: string; rank?: number }
   >
 >(JSON.parse(localStorage.getItem("connection-layout") || "{}"));
-const config = ref<Connection>(),
+const config = ref<Connection | Asset>(),
   folder = ref(""),
   color = ref("");
 function savePref(id: string, patch: Record<string, unknown>) {
@@ -164,6 +153,34 @@ function sortable(item: Item, siblings: Item[]) {
     },
   };
 }
+function configure(item: Connection | Asset) {
+  config.value = item;
+  folder.value = prefs.value[item.id]?.folder || "";
+  color.value = prefs.value[item.id]?.color || "";
+}
+function subgroups<T extends Item>(items: T[], scope: string) {
+  const grouped = new Map<string, T[]>();
+  for (const item of items) {
+    const name = prefs.value[item.id]?.folder || "";
+    if (!grouped.has(name)) grouped.set(name, []);
+    grouped.get(name)!.push(item);
+  }
+  return Array.from(grouped, ([name, rows]) => ({
+    name,
+    rows,
+    key: scope + "-group-" + name,
+    header: !!name || grouped.size > 1,
+  }));
+}
+function dropGroup(items: Item[], name: string, event: DragEvent) {
+  if (!dragging || search.value.trim() || !items.some((r) => r.id === dragging))
+    return;
+  event.preventDefault();
+  if (event.type === "drop") {
+    savePref(dragging, { folder: name, rank: undefined });
+    dragging = "";
+  }
+}
 function relational(c: Connection) {
   return ["mysql", "postgres"].includes(typeOf(c));
 }
@@ -189,18 +206,11 @@ function connectionMenu(e: MouseEvent, c: Connection) {
     {
       label: "移至项目",
       disabled: demo,
-      run: () => {
-        hub.moving = c.id;
-        hub.dialog = "move";
-      },
+      run: () => hub.move(c.id),
     },
     {
       label: "分组与颜色",
-      run: () => {
-        folder.value = prefs.value[c.id]?.folder || "";
-        color.value = prefs.value[c.id]?.color || "";
-        config.value = c;
-      },
+      run: () => configure(c),
     },
     {
       label: "新建表",
@@ -209,6 +219,15 @@ function connectionMenu(e: MouseEvent, c: Connection) {
     },
     ...(relational(c)
       ? [
+          ...[
+            "新建数据库",
+            "复制数据库",
+            ...(typeOf(c) === "postgres" ? ["重命名数据库"] : []),
+          ].map((label) => ({
+            label: label + " SQL",
+            disabled: !connected || busy,
+            run: () => objectSql.value?.show(c, label),
+          })),
           {
             label: "备份与恢复",
             disabled: !connected || busy,
@@ -253,6 +272,10 @@ function objectMenu(e: MouseEvent, c: Connection, o: string) {
       ? [
           ...(kind === "table"
             ? [
+                ...["复制表结构", "重命名表"].map((label) => ({
+                  label: label + " SQL",
+                  run: () => objectSql.value?.show(c, label, o),
+                })),
                 {
                   label: "备份此表",
                   run: () => backup.value?.show(c, o),
@@ -350,6 +373,7 @@ const groups = computed(() =>
                 a.env === id &&
                 a.kind === kind &&
                 (matches(folderNames[kind]) ||
+                  matches(prefs.value[a.id]?.folder || "") ||
                   matches(labels[kind]) ||
                   matches(a.name) ||
                   matches(hub.describe(a))),
@@ -525,7 +549,10 @@ function branchesFor(c: Connection) {
       items: buckets.get(kind)!,
     }))
     .filter(
-      (branch) => branch.items.length || (all && branch.kind !== "other"),
+      (branch) =>
+        branch.items.length ||
+        (all && branch.kind !== "other") ||
+        (branch.kind === "key" && !!catalog.redisCursor),
     );
 }
 const tree = computed(
@@ -581,7 +608,7 @@ function scopeMenu(e: MouseEvent, c: Connection) {
     { label: "刷新", run: () => ws.connect(c) },
     {
       label: "新建表",
-      disabled: !loaded,
+      disabled: !loaded || c.profile.kind === "redis" || c.profile.readOnly,
       run: () => details.value?.show(c, ""),
     },
     {
@@ -824,6 +851,37 @@ watch(
 watch(open, (v) => {
   if (!v) pass.value = "";
 });
+watch(
+  () => hub.databaseLink,
+  (link) => {
+    if (!link) return;
+    hub.databaseLink = undefined;
+    const asset = hub.assets.find(
+      (a) => a.kind === "docker" && a.id === link.asset,
+    );
+    if (!asset || open.value)
+      return message.warning("请先关闭连接表单并核对项目");
+    if (
+      asset.via &&
+      !hub.assets.some(
+        (a) => a.id === asset.via && a.env === asset.env && a.ssh?.fingerprint,
+      )
+    )
+      return message.warning("请先核验同环境 SSH 主机指纹");
+    newConnection(undefined, asset.env);
+    choose(link.kind);
+    form.value.host = "127.0.0.1";
+    form.value.port = link.port;
+    form.value.name = asset.name + " · " + link.kind + " " + link.port;
+    if (asset.via) {
+      selectRoute(asset.via);
+      if (!form.value.tunnel) {
+        open.value = false;
+        message.error("主机无法核验，已停止添加");
+      }
+    }
+  },
+);
 defineExpose({ newConnection });
 </script>
 <template>
@@ -908,29 +966,7 @@ defineExpose({ newConnection });
             {{ mask(p.name) }}
           </option>
         </select>
-        <a-dropdown :trigger="['click']">
-          <button title="项目密码与锁定" aria-label="项目密码与锁定">
-            <LockKeyhole />
-          </button>
-          <template #overlay
-            ><a-menu>
-              <a-menu-item
-                key="unlock"
-                :disabled="unlocked.has(hub.project)"
-                @click="unlockCurrent()"
-                >{{
-                  unlocked.has(hub.project) ? "当前项目已解锁" : "解锁当前项目"
-                }}</a-menu-item
-              >
-              <a-menu-item key="import" @click="unlockCurrent(true)"
-                >导入旧系统凭据</a-menu-item
-              >
-              <a-menu-item key="lock" @click="lockAll"
-                >锁定全部项目</a-menu-item
-              >
-            </a-menu></template
-          >
-        </a-dropdown>
+        <ProjectMenu />
         <button title="新建项目" @click="hub.requestProject()">
           <FolderPlus />
         </button>
@@ -943,21 +979,24 @@ defineExpose({ newConnection });
           type="search"
         />
       </div>
-      <ContextMenu ref="menu" /><ObjectDetails ref="details" /><DatabaseBackup
-        ref="backup"
-      />
+      <ContextMenu ref="menu" /><ObjectDetails ref="details" /><ObjectSql
+        ref="objectSql"
+        @copy-fields="
+          (c, source, target) => details?.copyFields(c, source, target)
+        "
+      /><DatabaseBackup ref="backup" />
       <a-modal
         :open="!!config"
-        title="连接分组与颜色"
+        title="资源分组与颜色"
         @cancel="config = undefined"
         @ok="
-          savePref(config!.id, { folder, color });
+          savePref(config!.id, { folder: folder.trim(), color });
           config = undefined;
         "
       >
         <a-input
           v-model:value="folder"
-          placeholder="输入分组名"
+          placeholder="输入分组名，留空移出分组"
           :maxlength="24" /><a-select
           style="width: 100%"
           v-model:value="color"
@@ -991,260 +1030,363 @@ defineExpose({ newConnection });
               @toggle="toggle(databaseGroup(g.id))"
               @add="newConnection(undefined, g.id)"
             >
-              <div v-for="c in g.items" :key="c.id">
-                <div
-                  class="node"
-                  @contextmenu.stop.prevent="connectionMenu($event, c)"
+              <template
+                v-for="sub in subgroups(g.items, databaseGroup(g.id))"
+                :key="sub.key"
+              >
+                <button
+                  v-if="sub.header"
+                  class="op-line custom-folder"
+                  :aria-expanded="expanded(sub.key) || !!search.trim()"
+                  @click="toggle(sub.key)"
+                  @dragover="dropGroup(g.items, sub.name, $event)"
+                  @drop="dropGroup(g.items, sub.name, $event)"
                 >
-                  <button
-                    class="node-name"
-                    :aria-expanded="
-                      ws.catalogs[c.id] ? expanded(c.id) : undefined
+                  <component
+                    :is="
+                      expanded(sub.key) || search.trim()
+                        ? ChevronDown
+                        : ChevronRight
                     "
-                    @click="activate(c)"
-                    v-bind="sortable(c, g.items)"
-                    :title="c.profile.name"
-                  >
-                    <component
-                      class="arrow"
-                      :is="
-                        ws.catalogs[c.id] && expanded(c.id)
-                          ? ChevronDown
-                          : ChevronRight
-                      "
-                    />
-                    <span class="db-icon"
-                      ><Database :title="ws.status[c.id] || '尚未连接'" /><i
-                        v-if="ws.catalogs[c.id]"
-                        :title="ws.status[c.id]"
-                        :class="{
-                          lost:
-                            ws.status[c.id] &&
-                            !ws.status[c.id].startsWith('上次'),
-                        }"
-                    /></span>
-                    <b
-                      :style="{
-                        color: prefs[c.id]?.color
-                          ? 'var(--' + prefs[c.id]?.color + ')'
-                          : undefined,
-                      }"
-                      >{{ prefs[c.id]?.favorite ? "★ " : ""
-                      }}{{
-                        prefs[c.id]?.folder ? prefs[c.id]?.folder + " / " : ""
-                      }}{{ c.profile.name }}</b
-                    ><small :title="ws.status[c.id] || '尚未连接'">{{
-                      ws.status[c.id] && !ws.status[c.id].startsWith("上次")
-                        ? ws.status[c.id]
-                        : titleOf(c)
-                    }}</small>
-                  </button>
-                  <Loader2 class="spin" v-if="ws.busy(c.id)" />
-                  <button
-                    v-if="c.id !== 'demo'"
-                    class="connection-more"
-                    title="连接操作"
-                    :aria-label="c.profile.name + ' 的连接操作'"
-                    aria-haspopup="menu"
-                    @click="connectionMenu($event, c)"
-                  >
-                    <Ellipsis />
-                  </button>
-                  <div v-if="c.id !== 'demo'" class="node-tools">
-                    <button title="复制连接" @click="newConnection(c)">
-                      <CopyPlus />
-                    </button>
-                    <button
-                      v-if="ws.catalogs[c.id]"
-                      title="断开连接"
-                      @click="ws.disconnect(c)"
-                    >
-                      <Unplug />
-                    </button>
-                    <button title="移除连接" @click="remove(c)">
-                      <Trash2 />
-                    </button>
-                  </div>
-                </div>
-                <div v-if="ws.catalogs[c.id] && expanded(c.id)">
-                  <template v-for="node in tree.get(c.id)" :key="node.key">
+                  /><FolderKanban />{{ mask(sub.name || "未分组")
+                  }}<small>{{ sub.rows.length }}</small>
+                </button>
+                <template
+                  v-if="!sub.header || expanded(sub.key) || search.trim()"
+                >
+                  <div v-for="c in sub.rows" :key="c.id">
                     <div
-                      v-if="node.dbLevel"
-                      class="scope-line"
-                      @contextmenu.prevent.stop="scopeMenu($event, node.db)"
+                      class="node"
+                      @contextmenu.stop.prevent="connectionMenu($event, c)"
                     >
                       <button
-                        class="branch"
-                        :title="'数据库 ' + mask(node.db.profile.database)"
+                        class="node-name"
                         :aria-expanded="
-                          !!ws.catalogs[node.db.id] && expanded(node.key)
+                          ws.catalogs[c.id] ? expanded(c.id) : undefined
                         "
-                        @click="openScope(node.db, node.key)"
+                        @click="activate(c)"
+                        v-bind="sortable(c, sub.rows)"
+                        :title="c.profile.name"
                       >
                         <component
                           class="arrow"
                           :is="
-                            ws.catalogs[node.db.id] && expanded(node.key)
+                            ws.catalogs[c.id] && expanded(c.id)
                               ? ChevronDown
                               : ChevronRight
                           "
                         />
-                        <Database /><span>{{
-                          mask(node.db.profile.database)
-                        }}</span>
-                        <Loader2 v-if="ws.busy(node.db.id)" class="spin" />
-                        <small
-                          v-else-if="
-                            ws.current.profile.database ===
-                              node.db.profile.database &&
-                            parentId(ws.current.id) === c.id
-                          "
-                          >当前</small
-                        >
+                        <span class="db-icon"
+                          ><Database :title="ws.status[c.id] || '尚未连接'" /><i
+                            v-if="ws.catalogs[c.id]"
+                            :title="ws.status[c.id]"
+                            :class="{
+                              lost:
+                                ws.status[c.id] &&
+                                !ws.status[c.id].startsWith('上次'),
+                            }"
+                        /></span>
+                        <b
+                          :style="{
+                            color: prefs[c.id]?.color
+                              ? 'var(--' + prefs[c.id]?.color + ')'
+                              : undefined,
+                          }"
+                          >{{ prefs[c.id]?.favorite ? "★ " : ""
+                          }}{{ c.profile.name }}</b
+                        ><small :title="ws.status[c.id] || '尚未连接'">{{
+                          ws.status[c.id] && !ws.status[c.id].startsWith("上次")
+                            ? ws.status[c.id]
+                            : titleOf(c)
+                        }}</small>
                       </button>
+                      <Loader2 class="spin" v-if="ws.busy(c.id)" />
                       <button
-                        class="scope-query"
-                        :title="
-                          '在 ' + mask(node.db.profile.database) + ' 新建查询'
-                        "
-                        @click="ws.switchQuery(node.db.id)"
+                        v-if="c.id !== 'demo'"
+                        class="connection-more"
+                        title="连接操作"
+                        :aria-label="c.profile.name + ' 的连接操作'"
+                        aria-haspopup="menu"
+                        @click="connectionMenu($event, c)"
                       >
-                        <FilePlus2 />
+                        <Ellipsis />
                       </button>
+                      <div v-if="c.id !== 'demo'" class="node-tools">
+                        <button title="复制连接" @click="newConnection(c)">
+                          <CopyPlus />
+                        </button>
+                        <button
+                          v-if="ws.catalogs[c.id]"
+                          title="断开连接"
+                          @click="ws.disconnect(c)"
+                        >
+                          <Unplug />
+                        </button>
+                        <button title="移除连接" @click="remove(c)">
+                          <Trash2 />
+                        </button>
+                      </div>
                     </div>
-                    <div
-                      v-if="ws.catalogs[node.db.id] && expanded(node.key)"
-                      :class="{ 'scope-indent': node.dbLevel }"
-                    >
-                      <template v-for="entry in node.scopes" :key="entry.key">
+                    <div v-if="ws.catalogs[c.id] && expanded(c.id)">
+                      <template v-for="node in tree.get(c.id)" :key="node.key">
                         <div
-                          v-if="node.schemaLevel"
+                          v-if="node.dbLevel"
                           class="scope-line"
-                          @contextmenu.prevent.stop="
-                            scopeMenu($event, entry.conn)
-                          "
+                          @contextmenu.prevent.stop="scopeMenu($event, node.db)"
                         >
                           <button
                             class="branch"
-                            :title="'模式 ' + mask(entry.name)"
+                            :title="'数据库 ' + mask(node.db.profile.database)"
                             :aria-expanded="
-                              !!ws.catalogs[entry.conn.id] &&
-                              expanded(entry.key)
+                              !!ws.catalogs[node.db.id] && expanded(node.key)
                             "
-                            @click="openScope(entry.conn, entry.key)"
+                            @click="openScope(node.db, node.key)"
                           >
                             <component
                               class="arrow"
                               :is="
-                                ws.catalogs[entry.conn.id] &&
-                                expanded(entry.key)
+                                ws.catalogs[node.db.id] && expanded(node.key)
                                   ? ChevronDown
                                   : ChevronRight
                               "
                             />
-                            <Layers /><span>{{ mask(entry.name) }}</span
-                            ><Loader2
-                              v-if="ws.busy(entry.conn.id)"
-                              class="spin"
-                            />
-                            <small v-else-if="ws.current.id === entry.conn.id"
+                            <Database /><span v-if="c.profile.kind === 'redis'"
+                              >DB{{ node.db.profile.database }} ·
+                              {{
+                                ws.catalogs[node.db.id]?.redisCounts?.[
+                                  node.db.profile.database
+                                ] ??
+                                ws.catalogs[c.id]?.redisCounts?.[
+                                  node.db.profile.database
+                                ] ??
+                                "—"
+                              }}
+                              Key</span
+                            ><span v-else>{{
+                              mask(node.db.profile.database)
+                            }}</span>
+                            <Loader2 v-if="ws.busy(node.db.id)" class="spin" />
+                            <small
+                              v-else-if="
+                                ws.current.profile.database ===
+                                  node.db.profile.database &&
+                                parentId(ws.current.id) === c.id
+                              "
                               >当前</small
                             >
                           </button>
                           <button
                             class="scope-query"
-                            :title="'在模式 ' + mask(entry.name) + ' 新建查询'"
-                            @click="ws.switchQuery(entry.conn.id)"
+                            :title="
+                              '在 ' +
+                              mask(node.db.profile.database) +
+                              ' 新建查询'
+                            "
+                            @click="ws.switchQuery(node.db.id)"
                           >
                             <FilePlus2 />
                           </button>
                         </div>
                         <div
-                          v-if="
-                            ws.catalogs[entry.conn.id] && expanded(entry.key)
-                          "
-                          :class="{ 'scope-indent': node.schemaLevel }"
+                          v-if="ws.catalogs[node.db.id] && expanded(node.key)"
+                          :class="{ 'scope-indent': node.dbLevel }"
                         >
                           <template
-                            v-for="branch in entry.branches"
-                            :key="branch.key"
+                            v-for="entry in node.scopes"
+                            :key="entry.key"
                           >
-                            <button
-                              :aria-expanded="expanded(branch.key)"
-                              class="branch"
-                              :data-object-kind="branch.kind"
-                              @click="toggle(branch.key)"
-                            >
-                              <component
-                                class="arrow"
-                                :is="
-                                  expanded(branch.key)
-                                    ? ChevronDown
-                                    : ChevronRight
-                                "
-                              />
-                              <component :is="OBJECT_TYPES[branch.kind].icon" />
-                              {{ OBJECT_TYPES[branch.kind].label }}
-                              <small>{{ branch.items.length }}</small>
-                            </button>
                             <div
-                              v-if="expanded(branch.key)"
-                              class="objects"
-                              :data-object-kind="branch.kind"
+                              v-if="node.schemaLevel"
+                              class="scope-line"
+                              @contextmenu.prevent.stop="
+                                scopeMenu($event, entry.conn)
+                              "
                             >
                               <button
-                                v-for="o in branch.items.slice(
-                                  0,
-                                  limits[branch.key] || PAGE_SIZE,
-                                )"
-                                :key="o"
-                                :title="'预览 ' + mask(o)"
-                                :class="{
-                                  chosen:
-                                    ws.tab?.id === entry.conn.id &&
-                                    (o ===
-                                      (ws.tabObject(ws.tab) ?? ws.tab.name) ||
-                                      (entry.conn.id === 'demo' &&
-                                        ws.tab.name === '订单明细' &&
-                                        o === 'orders')),
-                                }"
-                                @contextmenu.stop.prevent="
-                                  objectMenu($event, entry.conn, o)
+                                class="branch"
+                                :title="'模式 ' + mask(entry.name)"
+                                :aria-expanded="
+                                  !!ws.catalogs[entry.conn.id] &&
+                                  expanded(entry.key)
                                 "
-                                @click="ws.preview(entry.conn, o)"
+                                @click="openScope(entry.conn, entry.key)"
                               >
                                 <component
-                                  :is="OBJECT_TYPES[branch.kind].icon"
-                                /><span>{{ mask(o) }}</span>
+                                  class="arrow"
+                                  :is="
+                                    ws.catalogs[entry.conn.id] &&
+                                    expanded(entry.key)
+                                      ? ChevronDown
+                                      : ChevronRight
+                                  "
+                                />
+                                <Layers /><span>{{ mask(entry.name) }}</span
+                                ><Loader2
+                                  v-if="ws.busy(entry.conn.id)"
+                                  class="spin"
+                                />
+                                <small
+                                  v-else-if="ws.current.id === entry.conn.id"
+                                  >当前</small
+                                >
                               </button>
                               <button
-                                v-if="
-                                  branch.items.length >
-                                  (limits[branch.key] || PAGE_SIZE)
+                                class="scope-query"
+                                :title="
+                                  '在模式 ' + mask(entry.name) + ' 新建查询'
                                 "
-                                @click="
-                                  limits[branch.key] =
-                                    (limits[branch.key] || PAGE_SIZE) +
-                                    PAGE_SIZE
-                                "
+                                @click="ws.switchQuery(entry.conn.id)"
                               >
-                                加载更多{{ OBJECT_TYPES[branch.kind].label }}…
+                                <FilePlus2 />
                               </button>
-                              <p v-if="!branch.items.length">
-                                暂无可见{{ OBJECT_TYPES[branch.kind].label }}
+                            </div>
+                            <div
+                              v-if="
+                                ws.catalogs[entry.conn.id] &&
+                                expanded(entry.key)
+                              "
+                              :class="{ 'scope-indent': node.schemaLevel }"
+                            >
+                              <template
+                                v-for="branch in entry.branches"
+                                :key="branch.key"
+                              >
+                                <button
+                                  :aria-expanded="expanded(branch.key)"
+                                  class="branch"
+                                  :data-object-kind="branch.kind"
+                                  @click="toggle(branch.key)"
+                                >
+                                  <component
+                                    class="arrow"
+                                    :is="
+                                      expanded(branch.key)
+                                        ? ChevronDown
+                                        : ChevronRight
+                                    "
+                                  />
+                                  <component
+                                    :is="OBJECT_TYPES[branch.kind].icon"
+                                  />
+                                  {{ OBJECT_TYPES[branch.kind].label }}
+                                  <small>{{ branch.items.length }}</small>
+                                </button>
+                                <div
+                                  v-if="expanded(branch.key)"
+                                  class="objects"
+                                  :data-object-kind="branch.kind"
+                                >
+                                  <template v-if="branch.kind === 'key'">
+                                    <RedisTree
+                                      :items="branch.items"
+                                      :active="
+                                        ws.tab?.id === entry.conn.id
+                                          ? ws.tab.name
+                                          : ''
+                                      "
+                                      :search="!!search.trim()"
+                                      @select="ws.preview(entry.conn, $event)"
+                                      @menu="
+                                        (event, key) =>
+                                          objectMenu(event, entry.conn, key)
+                                      "
+                                    />
+                                    <p
+                                      v-if="ws.catalogs[entry.conn.id].skipped"
+                                    >
+                                      跳过
+                                      {{ ws.catalogs[entry.conn.id].skipped }}
+                                      个无法显示的键
+                                    </p>
+                                    <button
+                                      v-if="
+                                        ws.catalogs[entry.conn.id].redisCursor
+                                      "
+                                      :disabled="ws.busy(entry.conn.id)"
+                                      @click="ws.scanRedis(entry.conn.id)"
+                                    >
+                                      {{
+                                        ws.busy(entry.conn.id)
+                                          ? "扫描中…"
+                                          : "继续扫描键空间"
+                                      }}
+                                    </button>
+                                    <p v-else-if="!branch.items.length">
+                                      暂无可见键
+                                    </p>
+                                  </template>
+                                  <template v-else>
+                                    <button
+                                      v-for="o in branch.items.slice(
+                                        0,
+                                        limits[branch.key] || PAGE_SIZE,
+                                      )"
+                                      :key="o"
+                                      :title="'预览 ' + mask(o)"
+                                      :class="{
+                                        chosen:
+                                          ws.tab?.id === entry.conn.id &&
+                                          (o ===
+                                            (ws.tabObject(ws.tab) ??
+                                              ws.tab.name) ||
+                                            (entry.conn.id === 'demo' &&
+                                              ws.tab.name === '订单明细' &&
+                                              o === 'orders')),
+                                      }"
+                                      @contextmenu.stop.prevent="
+                                        objectMenu($event, entry.conn, o)
+                                      "
+                                      @click="ws.preview(entry.conn, o)"
+                                    >
+                                      <component
+                                        :is="OBJECT_TYPES[branch.kind].icon"
+                                      /><span>{{ mask(o) }}</span>
+                                    </button>
+                                    <button
+                                      v-if="
+                                        branch.items.length >
+                                        (limits[branch.key] || PAGE_SIZE)
+                                      "
+                                      @click="
+                                        limits[branch.key] =
+                                          (limits[branch.key] || PAGE_SIZE) +
+                                          PAGE_SIZE
+                                      "
+                                    >
+                                      加载更多{{
+                                        OBJECT_TYPES[branch.kind].label
+                                      }}…
+                                    </button>
+                                    <p v-if="!branch.items.length">
+                                      暂无可见{{
+                                        OBJECT_TYPES[branch.kind].label
+                                      }}
+                                    </p>
+                                  </template>
+                                </div>
+                              </template>
+                              <DatabasePrograms
+                                v-if="
+                                  ['mysql', 'postgres'].includes(
+                                    entry.conn.profile.kind,
+                                  )
+                                "
+                                :key="entry.conn.id"
+                                :id="entry.conn.id"
+                                :search="search"
+                              />
+                              <p v-if="ws.catalogs[entry.conn.id].truncated">
+                                目录达上限，已列前 2 万项
                               </p>
                             </div>
                           </template>
-                          <p v-if="ws.catalogs[entry.conn.id].truncated">
-                            目录达上限，已列前 2 万项
-                          </p>
                         </div>
                       </template>
                     </div>
-                  </template>
-                </div>
-              </div>
-            </ResourceFolder>
+                  </div>
+                </template></template
+              ></ResourceFolder
+            >
             <ResourceFolder
               v-for="directory in g.folders"
               :key="directory.key"
@@ -1256,40 +1398,75 @@ defineExpose({ newConnection });
               @toggle="toggle(directory.key)"
               @add="hub.edit(directory.kind, undefined, g.id)"
             >
-              <button
-                v-for="a in directory.assets"
-                :key="a.id"
-                class="resource-node"
-                v-bind="sortable(a, directory.assets)"
-                :class="{ chosen: a.id === hub.selected?.id }"
-                @click="selectResource(a, $event)"
-                @dblclick="doubleClickResource(a)"
-                :title="mask(hub.describe(a))"
-                @contextmenu.prevent="
-                  menu?.show($event, [
-                    { label: '打开', run: () => hub.open(a) },
-                    ...(a.kind === 'ssh'
-                      ? [
-                          {
-                            label: '新建终端并连接',
-                            run: () => hub.openTerminal(a),
-                          },
-                          {
-                            label: '管理 Docker',
-                            run: () => hub.dockerFor(a),
-                          },
-                        ]
-                      : []),
-                    { label: '编辑资源', run: () => hub.edit(a.kind, a) },
-                  ])
-                "
+              <template
+                v-for="sub in subgroups(directory.assets, directory.key)"
+                :key="sub.key"
               >
-                <component :is="icons[a.kind]" /><b>{{ mask(a.name) }}</b>
-                <small v-if="a.kind === 'docker'">{{
-                  a.via ? "SSH" : "本机"
-                }}</small>
-              </button>
-            </ResourceFolder>
+                <button
+                  v-if="sub.header"
+                  class="op-line custom-folder"
+                  :aria-expanded="expanded(sub.key) || !!search.trim()"
+                  @click="toggle(sub.key)"
+                  @dragover="dropGroup(directory.assets, sub.name, $event)"
+                  @drop="dropGroup(directory.assets, sub.name, $event)"
+                >
+                  <component
+                    :is="
+                      expanded(sub.key) || search.trim()
+                        ? ChevronDown
+                        : ChevronRight
+                    "
+                  /><FolderKanban />{{ mask(sub.name || "未分组")
+                  }}<small>{{ sub.rows.length }}</small>
+                </button>
+                <template
+                  v-if="!sub.header || expanded(sub.key) || search.trim()"
+                >
+                  <button
+                    v-for="a in sub.rows"
+                    :key="a.id"
+                    class="resource-node"
+                    v-bind="sortable(a, sub.rows)"
+                    :class="{ chosen: a.id === hub.selected?.id }"
+                    @click="selectResource(a, $event)"
+                    @dblclick="doubleClickResource(a)"
+                    :title="mask(hub.describe(a))"
+                    @contextmenu.prevent="
+                      menu?.show($event, [
+                        { label: '打开', run: () => hub.open(a) },
+                        ...(a.kind === 'ssh'
+                          ? [
+                              {
+                                label: '新建终端并连接',
+                                run: () => hub.openTerminal(a),
+                              },
+                              {
+                                label: '管理 Docker',
+                                run: () => hub.dockerFor(a),
+                              },
+                            ]
+                          : []),
+                        { label: '编辑资源', run: () => hub.edit(a.kind, a) },
+                        { label: '分组与颜色', run: () => configure(a) },
+                        { label: '移至项目', run: () => hub.move(a.id) },
+                      ])
+                    "
+                  >
+                    <component :is="icons[a.kind]" /><b
+                      :style="{
+                        color: prefs[a.id]?.color
+                          ? 'var(--' + prefs[a.id]?.color + ')'
+                          : undefined,
+                      }"
+                      >{{ mask(a.name) }}</b
+                    >
+                    <small v-if="a.kind === 'docker'">{{
+                      a.via ? "SSH" : "本机"
+                    }}</small>
+                  </button>
+                </template></template
+              ></ResourceFolder
+            >
           </template>
         </div>
         <p v-if="!groups.length">
@@ -1431,6 +1608,9 @@ defineExpose({ newConnection });
           :visibility-toggle="false"
       /></label>
     </fieldset>
+    <a-checkbox :disabled="pending" v-model:checked="form.readOnly"
+      >只读保护（禁止通过此连接写入）</a-checkbox
+    >
     <div class="security">
       <a-checkbox :disabled="pending" v-model:checked="remember"
         >长期记住密码（{{ credentialStore }}）</a-checkbox
@@ -1544,5 +1724,18 @@ defineExpose({ newConnection });
 }
 .scope-indent {
   padding-left: var(--tree-step);
+}
+</style>
+
+<style scoped>
+.custom-folder {
+  width: 100%;
+  padding-inline-start: calc(var(--tree-step) * 3);
+  font-size: var(--small);
+  color: var(--secondary);
+  overflow: hidden;
+}
+.custom-folder small {
+  margin-inline-start: auto;
 }
 </style>

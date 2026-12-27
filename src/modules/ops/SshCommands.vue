@@ -22,9 +22,11 @@ import {
   SquareTerminal,
   Star,
 } from "lucide-vue-next";
+import { Channel } from "@tauri-apps/api/core";
 import { api, names } from "../../api/client";
 import { useOps, type Asset } from "../../stores/ops";
-import { mask } from "../../api/privacy";
+import { copyText } from "../../api/clipboard";
+import { mask, safeDraft } from "../../api/privacy";
 const props = defineProps<{ asset: Asset; session: string }>(),
   hub = useOps();
 type Item = { group: string; name: string; command: string };
@@ -37,6 +39,49 @@ type Outcome = {
     truncated?: boolean;
   };
 };
+function copyHistory(s: string) {
+  void copyText(s);
+}
+const historyKey =
+  "ssh-history-v1:" + props.asset.project + ":" + props.asset.id;
+const history = ref<string[]>([]),
+  query = ref("");
+async function historyItems(key: string) {
+  const raw = localStorage.getItem(key);
+  if (!raw) return [];
+  return JSON.parse(
+    new TextDecoder().decode(
+      new Uint8Array(await book(false, JSON.parse(raw))),
+    ),
+  ) as string[];
+}
+onMounted(() => {
+  void historyItems(historyKey)
+    .then((list) => (history.value = list))
+    .catch(() => message.warning("历史不可读取，已保留原记录"));
+});
+async function record(ids: string[], text: string) {
+  if (
+    !safeDraft(text) ||
+    text.length > 2000 ||
+    /--?p\S*\s|Bearer |BEGIN |\bkey=/i.test(text)
+  )
+    return;
+  for (const id of ids) {
+    const key = "ssh-history-v1:" + props.asset.project + ":" + id;
+    const list = [
+      text,
+      ...(await historyItems(key)).filter((s) => s !== text),
+    ].slice(0, 80);
+    localStorage.setItem(
+      key,
+      JSON.stringify(
+        await book(true, Array.from(encoder.encode(JSON.stringify(list)))),
+      ),
+    );
+    if (key === historyKey) history.value = list;
+  }
+}
 const storage = "ssh-commands-v1:" + props.asset.project;
 const saved = ref<Item[]>([]),
   name = ref(""),
@@ -203,7 +248,38 @@ function select(i?: Item) {
   command.value = i?.command || "";
   params.value = {};
 }
+watch(
+  () => hub.commandTarget,
+  (t) => {
+    if (!t || t.session !== props.session) return;
+    hub.commandTarget = undefined;
+    if (command.value.trim()) {
+      message.info("命令编辑器中已有草稿，请先处理");
+      return;
+    }
+    select({ group: "", name: "", command: t.command });
+    targets.value = [props.session];
+  },
+  { immediate: true },
+);
+const attempted = ref<{ id: string; session: string }[]>([]);
+const failed = computed(() => results.value.filter((r) => r.result.code !== 0));
+function selectFailures() {
+  targets.value = attempted.value
+    .filter(
+      (h) =>
+        failed.value.some((r) => r.id === h.id) &&
+        hosts.value.some((t) => t.session === h.session),
+    )
+    .map((h) => h.session);
+  show.value = false;
+  if (!targets.value.length) message.warning("失败主机已断开，请重新选择");
+}
 function preview() {
+  if (selected.value.length > 16) {
+    message.warning("每次最多选择 16 台主机");
+    return;
+  }
   if (!command.value.trim() || !selected.value.length) {
     message.info("请填写命令并选择主机");
     return;
@@ -230,15 +306,34 @@ watch([() => selected.value.map((h) => h.session).join(","), expanded], () => {
 async function run() {
   if (!review.value || busy.value || !selected.value.length) return;
   busy.value = true;
+  attempted.value = selected.value.map(({ id, session }) => ({ id, session }));
+  results.value = [];
+  review.value = false;
+  show.value = true;
+  const progress = new Channel<Outcome>();
+  progress.onmessage = (row) => {
+    if (busy.value && !results.value.some((r) => r.id === row.id))
+      results.value.push(row);
+  };
   try {
+    const template = command.value;
     results.value = await api<Outcome[]>("ssh_batch", {
+      progress,
       session: props.session,
       targets: selected.value.map((h) => h.session),
       command: expanded.value,
     });
-    review.value = false;
-    show.value = true;
+    await record(
+      attempted.value.map((h) => h.id),
+      template,
+    ).catch(() => message.warning("历史未保存"));
   } catch (e) {
+    for (const host of attempted.value)
+      if (!results.value.some((r) => r.id === host.id))
+        results.value.push({
+          id: host.id,
+          result: { error: "未获得结果，请核实后再试" },
+        });
     message.error(mask(String(e)));
   } finally {
     busy.value = false;
@@ -254,6 +349,19 @@ async function run() {
           <Plus />
         </button>
       </header>
+      <details>
+        <summary>本机快捷命令历史 · {{ history.length }}</summary>
+        <a-input v-model:value="query" placeholder="搜索，点击填入编辑器" />
+        <div v-for="s in history.filter((x) => x.includes(query))" :key="s">
+          <button
+            :title="mask(s)"
+            @click="select({ name: '', group: '', command: s })"
+          >
+            {{ mask(s.slice(0, 36)) }}</button><button @click="copyHistory(s)">
+            复制
+          </button>
+        </div>
+      </details>
       <p v-if="loadFailed">无法解密，已禁止覆盖。</p>
       <p v-else-if="ready && !groups.length">
         保存常用命令后，可在这里按组查找。
@@ -328,6 +436,24 @@ async function run() {
       </div>
       <footer class="op-line">
         <small class="env"><Server />{{ names[asset.env] }}</small>
+        <button
+          v-if="hosts.length > 1"
+          :disabled="busy"
+          @click="
+            targets =
+              selected.length === hosts.length
+                ? []
+                : hosts.slice(0, 16).map((h) => h.session)
+          "
+        >
+          {{
+            selected.length === hosts.length
+              ? "清空"
+              : hosts.length > 16
+                ? "前 16 台"
+                : "全选"
+          }}
+        </button>
         <div class="hosts" aria-label="目标主机">
           <a-checkbox
             v-for="h in hosts"
@@ -412,7 +538,40 @@ async function run() {
         命令以远端账号权限执行，无法撤销。超时不会自动重试。
       </div>
     </a-modal>
-    <a-modal v-model:open="show" title="执行结果" :footer="null" width="64%">
+    <a-modal
+      v-model:open="show"
+      title="执行结果"
+      :closable="!busy"
+      :mask-closable="!busy"
+      :keyboard="!busy"
+      :footer="null"
+      width="64%"
+    >
+      <div class="op-line" role="status">
+        完成 {{ results.length }} / {{ attempted.length }} · 成功
+        {{ results.length - failed.length }} · 失败 {{ failed.length }}
+        <button
+          v-if="!busy && failed.length"
+          class="op-stroke"
+          @click="selectFailures"
+        >
+          仅选失败主机
+        </button>
+      </div>
+      <p
+        v-for="item in attempted.filter(
+          (h) => !results.some((r) => r.id === h.id),
+        )"
+        :key="item.id"
+      >
+        {{
+          mask(
+            hub.state.assets.find((a) => a.id === item.id)?.name ||
+              "已关闭主机",
+          )
+        }}
+        · 等待结果
+      </p>
       <section v-for="row in results" :key="row.id">
         <b
           >{{

@@ -56,7 +56,7 @@ async function start(page: Page, empty = false) {
             });
           if (cmd === "project_save") {
             projects.push({ id: "created", name: args.name });
-            return "created";
+            return { id: "created", recovery: "OH1-fixture" };
           }
           if (cmd === "save_connection") {
             profiles.push({ id: "copy", profile: args.profile });
@@ -133,6 +133,8 @@ test("没有正式项目，数据库加号直接开连接，建项目后保留�
   await page.getByLabel("项目密码", { exact: true }).fill("fixture-project");
   await page.getByLabel("确认项目密码").fill("fixture-project");
   await input.press("Enter");
+  await page.getByText("我已单独保存恢复密钥").click();
+  await page.getByRole("button", { name: /完\s*成/ }).click();
   await expect(page.locator(".project-field")).toContainText("首个项目");
   await expect(page.getByLabel("连接名称")).toHaveValue("新缓存");
   await expect(page.locator(".fields .ant-select").first()).toContainText(
@@ -174,6 +176,8 @@ test("复制演示项目旧连接默认沿用当前项目，行内新建保留�
   await page.getByLabel("项目密码", { exact: true }).fill("fixture-project");
   await page.getByLabel("确认项目密码").fill("fixture-project");
   await page.getByLabel("项目名称").press("Enter");
+  await page.getByText("我已单独保存恢复密钥").click();
+  await page.getByRole("button", { name: /完\s*成/ }).click();
   await expect(field).toContainText("新缓存组");
   await expect(page.getByLabel("连接名称")).toHaveValue("旧缓存 副本");
   await save.click();

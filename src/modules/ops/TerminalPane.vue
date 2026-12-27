@@ -2,6 +2,8 @@
 import { onBeforeUnmount, onMounted, ref, watch, nextTick } from "vue";
 import { Channel } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
+import SessionTools from "./session-tools.vue";
+const tools = ref<InstanceType<typeof SessionTools>>();
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
@@ -27,9 +29,10 @@ import { useOps, type Asset } from "../../stores/ops";
 const props = defineProps<{
   asset: Asset;
   hosts: Asset[];
-  docker?: { id: string; container: string; shell: string; name: string };
+  docker?: import("../../stores/ops").DockerShell;
   tabKey: string;
   visible: boolean;
+  resumeTmux?: boolean;
   autoConnect: boolean;
   number: number;
   active: boolean;
@@ -84,11 +87,12 @@ function hide() {
   finder.clearDecorations();
   term?.focus();
 }
+let managedInput = false;
 function send(text: string) {
   if (!id.value) return;
   const session = id.value;
   void (
-    props.asset.ssh
+    managedInput
       ? api("ssh_interact", { session, text, close: false })
       : api("ssh_input", { session, text })
   ).catch((e) => {
@@ -178,7 +182,7 @@ function context(e: MouseEvent) {
 }
 function close(session: string) {
   void (
-    props.asset.ssh
+    managedInput
       ? api("ssh_interact", { session, close: true })
       : api("ssh_close", { session })
   ).catch(() => {});
@@ -222,6 +226,7 @@ function disconnect() {
   finish(session);
   close(session);
 }
+const tmux = ref(!!props.resumeTmux);
 function connect() {
   if (id.value || disposed || waiting.value || entry.value) return;
   if (
@@ -247,6 +252,8 @@ async function start(automatic = false) {
     term.reset();
   } else term.writeln("\r\n[重新建立会话，不重放命令]");
   id.value = session;
+  // 一个终端的输入、缩放和关闭必须始终使用建立该会话时的传输通道。
+  managedInput = !!auth;
   hub.live.push(props.tabKey);
   state.value = "正在连接";
   try {
@@ -284,6 +291,7 @@ async function start(automatic = false) {
         id: props.asset.id,
         session,
         secret: password,
+        tmux: tmux.value,
         size: initial,
         output,
       });
@@ -313,6 +321,7 @@ async function start(automatic = false) {
     state.value = auth ? "已连接" : "交互会话";
     if (auth && !props.docker) {
       hub.shells.push({
+        tabKey: props.tabKey,
         session,
         assetId: props.asset.id,
         number: props.number,
@@ -344,7 +353,7 @@ function sendSize(cols: number, rows: number) {
   const session = id.value;
   if (!session || !ready.value) return;
   void (
-    props.asset.ssh
+    managedInput
       ? api("ssh_interact", { session, size: [cols, rows], close: false })
       : api("ssh_resize", { session, cols, rows })
   ).catch(() => {});
@@ -438,6 +447,13 @@ onMounted(() => {
     }
     return k !== "v";
   });
+  term.onSelectionChange(() => tools.value?.copy(term?.getSelection() || ""));
+  term.onLineFeed(() => {
+    const buf = term?.buffer.active;
+    if (!buf || buf.type !== "normal") return;
+    const line = buf.getLine(buf.baseY + buf.cursorY - 1);
+    if (line) tools.value?.line(line.translateToString(true), line.isWrapped);
+  });
   term.onData(send);
   term.onResize(({ cols, rows }) => sendSize(cols, rows));
   observer = new ResizeObserver(scheduleFit);
@@ -491,12 +507,28 @@ defineExpose({ changeDirectory, find, connect, disconnect });
         <span>{{ state }}</span>
       </small>
       <span v-if="!split" class="spacer" />
+      <SessionTools
+        v-if="id && ready && asset.ssh && !docker"
+        :key="id"
+        ref="tools"
+        :asset="asset"
+        :session="id"
+        @insert="paste"
+      />
       <button v-if="id || waiting" @click.stop="disconnect">
         <Unplug />{{ waiting ? "取消重连" : ready ? "断开" : "取消连接" }}
       </button>
       <button v-else class="play" @click="docker ? emit('reopen') : connect()">
         <Plug />{{ docker ? "进入容器" : "连接 SSH" }}
       </button>
+      <button
+        v-if="asset.ssh && !docker && !id && !waiting"
+        @click="tmux = false"
+        v-show="tmux"
+      >
+        切回普通终端
+      </button>
+      <small v-else-if="tmux">tmux</small>
       <button v-if="split" title="关闭此终端" @click.stop="remove">
         <X />
       </button>

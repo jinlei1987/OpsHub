@@ -21,6 +21,7 @@ interface Progress {
   current?: string;
 }
 interface Selection {
+  policy?: string;
   rootId: string;
   local: string;
   remote: string;
@@ -85,6 +86,8 @@ export const useTransfers = defineStore("ssh-transfers", () => {
       const result = await api<{
         bytes: number;
         cancelled: boolean;
+        skipped?: number;
+        renamed?: string[];
         completed: number;
       }>("ssh_transfer", {
         session,
@@ -95,6 +98,9 @@ export const useTransfers = defineStore("ssh-transfers", () => {
       job.phase = result.cancelled ? "cancelled" : "done";
       job.bytes = result.bytes;
       job.completed = result.completed;
+      if (result.skipped) job.path += " · 已跳过 " + result.skipped + " 项";
+      if (result.renamed?.length)
+        job.path += " → " + result.renamed.slice(0, 3).join("、");
       if (!result.cancelled) job.total = result.bytes;
     } catch (e) {
       job.phase = "failed";
@@ -154,5 +160,35 @@ export const useTransfers = defineStore("ssh-transfers", () => {
   function retry(job: Transfer, session: string) {
     if (job.phase === "failed" && !job.pending) void run(job, session, true);
   }
-  return { jobs, add, control, retry };
+  async function recover(host: string, session: string) {
+    try {
+      const result = await api<{ rows: Transfer[]; skipped: number }>(
+        "ssh_transfer_restore",
+        { session },
+      );
+      for (const row of result.rows)
+        if (!jobs.value.some((j) => j.id === row.id))
+          jobs.value.push({
+            ...row,
+            host,
+            session,
+            speed: 0,
+            paused: false,
+            stopping: false,
+            pending: false,
+            phase: "failed",
+            error: "已恢复断点，核对路径后点重试",
+          });
+      message.info(
+        "已恢复 " +
+          result.rows.length +
+          " 项，跳过 " +
+          result.skipped +
+          " 项。没有自动传输",
+      );
+    } catch (e) {
+      message.error(String(e));
+    }
+  }
+  return { jobs, add, control, retry, recover };
 });

@@ -10,6 +10,7 @@ const FAILED: &str = "无法读写本地连接配置";
 type Result<T> = std::result::Result<T, String>;
 impl Repository {
     pub fn init(&self) -> rusqlite::Result<()> {
+        self.init_schedule()?;
         Connection::open(&self.0)?.execute_batch(
         "CREATE TABLE IF NOT EXISTS dh_connection (
          id TEXT PRIMARY KEY, profile TEXT NOT NULL, remembered INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +101,7 @@ impl Repository {
         let (_, saved) = self.get(id)?;
         let mut db = self.open()?;
         let tx = db.transaction().map_err(|_| FAILED)?;
+        Self::check_schedule(&tx, id)?;
         if saved {
             keys::remove(&tx, &self.owner(id)?, STORE, id)?;
         }
@@ -112,9 +114,12 @@ impl Repository {
 impl Repository {
     pub fn update(&self, id: &str, p: &Profile, password: Option<&str>) -> Result<()> {
         p.validate()?;
-        let (_, saved) = self.get(id)?;
+        let (previous, saved) = self.get(id)?;
         let mut db = self.open()?;
         let tx = db.transaction().map_err(|_| FAILED)?;
+        if json!(previous) != json!(p) {
+            Self::check_schedule(&tx, id)?;
+        }
         let config = serde_json::to_string(p).map_err(|_| FAILED)?;
         if tx.execute("UPDATE dh_connection SET profile=?1, remembered=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND deleted=0 AND user_deleted=0",params![config,password.is_some(),id]).map_err(|_|FAILED)?!=1{
             return Err(FAILED.into())

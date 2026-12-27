@@ -5,7 +5,9 @@ use super::{
 use serde_json::{json, Value};
 // 只请求展示所需的字段，环境变量、标签、启动参数和网络驱动选项均不离开 Docker CLI。
 const DETAILS: &str = concat!(
-    r#"{"ports":{{json .NetworkSettings.Ports}},"bindings":{{json .HostConfig.PortBindings}},"#,
+    r#"{"driver":{{json .HostConfig.LogConfig.Type}},"maxSize":{{json (index .HostConfig.LogConfig.Config "max-size")}},"#,
+    r#""maxFile":{{json (index .HostConfig.LogConfig.Config "max-file")}},"logPath":{{json .LogPath}},"#,
+    r#""ports":{{json .NetworkSettings.Ports}},"bindings":{{json .HostConfig.PortBindings}},"#,
     r#""mounts":[{{range $i,$m := .Mounts}}{{if $i}},{{end}}"#,
     r#"{"kind":{{json $m.Type}},"source":{{json $m.Source}},"target":{{json $m.Destination}},"writable":{{json $m.RW}}}{{end}}],"#,
     r#""networks":[{{$sep := ""}}{{range $name,$n := .NetworkSettings.Networks}}{{if $n}}{{$sep}}{{$sep = ","}}"#,
@@ -37,6 +39,12 @@ struct Network {
 }
 #[derive(serde::Deserialize)]
 struct Details {
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(rename = "maxSize")]
+    max_size: Option<String>,
+    #[serde(rename = "maxFile")]
+    max_file: Option<String>,
     ports: Option<Ports>,
     bindings: Option<Ports>,
     mounts: Vec<Mount>,
@@ -74,7 +82,10 @@ pub(super) fn details(text: &str) -> Result<Value> {
             ports.push(json!({"target":key,"host":b.host,"port":b.port,"mode":"published"}));
         }
     }
-    Ok(json!({"ports":ports,"mounts":data.mounts,"networks":data.networks}))
+    Ok(
+        json!({"ports":ports,"mounts":data.mounts,"networks":data.networks,
+        "driver":data.driver,"maxSize":data.max_size,"maxFile":data.max_file}),
+    )
 }
 
 pub struct Operation<'a> {
@@ -83,6 +94,33 @@ pub struct Operation<'a> {
     action: &'a str,
 }
 impl<'a> Operation<'a> {
+    pub(super) fn range(&mut self, start: &'a str, end: &'a str) -> Result<()> {
+        let valid = |v: &str| {
+            matches!(v.len(), 24 | 30)
+                && v.ends_with('Z')
+                && v.bytes()
+                    .zip(if v.len() == 24 {
+                        &b"0000-00-00T00:00:00.000Z"[..]
+                    } else {
+                        &b"0000-00-00T00:00:00.000000000Z"[..]
+                    })
+                    .all(|(a, b)| {
+                        if *b == b'0' {
+                            a.is_ascii_digit()
+                        } else {
+                            a == *b
+                        }
+                    })
+        };
+        // 请求区间为毫秒，翻页游标为纳秒。同一毫秒内须补齐精度再比较。
+        let stamp = |v: &str| format!("{:0<29}", v.trim_end_matches('Z'));
+        if self.action != "logs" || !valid(start) || !valid(end) || stamp(start) >= stamp(end) {
+            return Err("请选择正确的日志起止时间".into());
+        }
+        self.args
+            .splice(2..4, ["--since", start, "--until", end, "--tail", "2000"]);
+        Ok(())
+    }
     pub(super) fn since(&mut self, s: &'a str) -> Result<()> {
         if !(20..=40).contains(&s.len())
             || !s.ends_with('Z')
@@ -108,7 +146,7 @@ pub fn operation<'a>(action: &'a str, id: &'a str) -> Result<Operation<'a>> {
                 "-a",
                 "--no-trunc",
                 "--format",
-                r#"{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}"#,
+                r#"{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "io.opshub.reference"}}"#,
             ],
             None,
         ),
@@ -137,7 +175,17 @@ fn listing(text: &str) -> Result<Value> {
         {
             return Err("Docker 容器列表格式无效".into());
         }
-        rows.push(json!({"id":cols[0],"name":cols[1],"image":cols[2],"state":cols[3],"status":cols[4],"compose":cols.get(5).unwrap_or(&"")}));
+        // 经 OpsHub 重建的容器按不可变 ID 启动，检查更新时仍须向用户展示原标签。
+        let reference = cols.get(6).filter(|s| {
+            !s.is_empty()
+                && s.len() <= 300
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"./:_-@".contains(&c))
+        });
+        rows.push(
+            json!({"id":cols[0],"name":cols[1],"image":cols[2],"state":cols[3],
+            "status":cols[4],"compose":cols.get(5).unwrap_or(&""),"reference":reference}),
+        );
     }
     Ok(json!({"containers":rows}))
 }
@@ -149,7 +197,19 @@ pub async fn execute(engine: &Engine, op: &Operation<'_>) -> Result<Value> {
     let text = String::from_utf8_lossy(&stdout);
     match op.action {
         "list" => listing(&text),
-        "details" => details(&text),
+        "details" => {
+            let mut data = details(&text)?;
+            let raw: Value = serde_json::from_str(&text).map_err(|_| "容器详情无效")?;
+            if let Some(path) = raw["logPath"].as_str() {
+                let id = op.args.last().ok_or("无容器 ID")?;
+                if path == format!("/var/lib/docker/containers/{id}/{id}-json.log")
+                    || path == format!("/var/lib/docker/containers/{id}/local-logs/container.log")
+                {
+                    data["logBytes"] = json!(engine.log_size(path).await);
+                }
+            }
+            Ok(data)
+        }
         "logs" => {
             let err = String::from_utf8_lossy(&stderr);
             let mut lines: Vec<_> = text.lines().chain(err.lines()).collect();
@@ -164,6 +224,18 @@ pub async fn execute(engine: &Engine, op: &Operation<'_>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_range_uses_full_precision() {
+        let id = "a".repeat(64);
+        let start = "2026-01-01T12:00:00.123Z";
+        let end = "2026-01-01T12:00:00.123000001Z";
+        let mut logs = operation("logs", &id).unwrap();
+        assert!(logs.range(end, start).is_err());
+        assert!(logs.range(start, "2026-01-01T12:00:00.123000000Z").is_err());
+        logs.range(start, end).unwrap();
+        assert_eq!(logs.args[5], end);
+    }
+
     #[test]
     fn compose_rows() {
         let id = "c".repeat(64);
@@ -190,6 +262,14 @@ mod tests {
         assert_eq!(empty["ports"], json!([]));
     }
 
+    #[test]
+    fn log_details_omit_paths_and_private_options() {
+        let v=details(r#"{"driver":"json-file","maxSize":"10m","maxFile":"3","logPath":"/private/example","token":"private","ports":null,"mounts":[],"networks":[]}"#).unwrap();
+        assert_eq!(v["driver"], "json-file");
+        assert_eq!(v["maxFile"], "3");
+        assert_eq!(v["maxSize"], "10m");
+        assert!(!v.to_string().contains("private"));
+    }
     #[test]
     fn separate_published_configured_and_unpublished_ports() {
         let info = details(r#"{

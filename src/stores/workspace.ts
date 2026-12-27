@@ -1,4 +1,4 @@
-import { unlocked } from "../api/project-access";
+import { checkUnlockedProject, unlocked } from "../api/project-access";
 import { useOps, type Inventory } from "./ops";
 import {
   databaseScope,
@@ -9,7 +9,7 @@ import {
 } from "../api/database-scope";
 import { codeOnly } from "../api/sql";
 import { changed, type Definition } from "../api/schema";
-import { mask, displayResult } from "../api/privacy";
+import { mask, displayResult, safeDraft } from "../api/privacy";
 import { computed, ref, reactive } from "vue";
 import { defineStore } from "pinia";
 import { message } from "ant-design-vue";
@@ -25,7 +25,21 @@ import { examples, tables } from "../api/demo";
 import { runDemo } from "../api/sandbox";
 
 export type CloseScope = "current" | "others" | "left" | "right" | "all";
+export interface GridPreset {
+  id: string;
+  target: string;
+  object: string;
+  name: string;
+  columns: string[];
+  rules: { col: string; op: string; value: string }[];
+  any: boolean;
+  sorts: { j: number; desc: boolean }[];
+  hidden: number[];
+  order: number[];
+  fixed: number[];
+}
 interface TabTarget {
+  sourceTab?: string;
   view: "query" | "data" | "design";
   object?: string;
   previewObject?: string;
@@ -77,9 +91,12 @@ export interface Tab extends TabTarget {
   selectedField?: string;
   schemaDraft?: Definition[];
   manual?: boolean;
+  points?: number;
   submitting?: boolean;
 }
 interface Log {
+  project: string;
+  at?: number;
   id: string;
   text: string;
   time: string;
@@ -87,6 +104,9 @@ interface Log {
   ok: boolean;
 }
 interface Catalog {
+  redisCounts?: Record<string, number>;
+  redisCursor?: string;
+  skipped?: number;
   database?: string;
   databases?: string[];
   schema?: string;
@@ -275,6 +295,26 @@ export const useWorkspace = defineStore("workspace", () => {
       demo,
   );
   const history = ref<Log[]>([]);
+  function mergeHistory(rows: Log[]) {
+    const counts = new Map<string, number>();
+    history.value = rows
+      .filter((h) => {
+        if (!resolve(h.id) || !safeDraft(h.text)) return false;
+        const project = hub.owner(h.id);
+        if (h.project !== undefined && h.project !== project) return false;
+        const count = (counts.get(project) ?? 0) + 1;
+        counts.set(project, count);
+        return count <= 500;
+      })
+      .map((h) =>
+        h.project === undefined ? { ...h, project: hub.owner(h.id) } : h,
+      );
+  }
+  const presets = ref<GridPreset[]>([]);
+  const favorites = ref<
+    { id: string; name: string; folder: string; text: string }[]
+  >([]);
+  const keepHistory = reactive(new Set<string>());
   const dark = ref(localStorage.getItem("theme") === "dark");
   const showComments = ref(localStorage.getItem("showComments") !== "false");
   function toggleComments() {
@@ -449,7 +489,7 @@ export const useWorkspace = defineStore("workspace", () => {
     active.value = key;
     if (tab.value?.stale) void refresh();
   }
-  function refresh() {
+  function refresh(auto = false) {
     if (tab.value?.group) {
       message.info("请重新打开「脚本」核对语句和参数");
       return;
@@ -459,6 +499,8 @@ export const useWorkspace = defineStore("workspace", () => {
         tab.value,
         tab.value.view === "query" ? tab.value.executed : undefined,
         true,
+        undefined,
+        auto === true,
       );
   }
   function mongo(t: Tab) {
@@ -503,7 +545,15 @@ export const useWorkspace = defineStore("workspace", () => {
       ["mysql", "postgres"].includes(typeOf(current.value)),
   );
   async function transaction(
-    action: "begin" | "commit" | "rollback" | "preview" | "discard" | "apply",
+    action:
+      | "mark"
+      | "rewind"
+      | "begin"
+      | "commit"
+      | "rollback"
+      | "preview"
+      | "discard"
+      | "apply",
     sql = "",
     password = "",
   ) {
@@ -519,11 +569,20 @@ export const useWorkspace = defineStore("workspace", () => {
       action === "apply" ||
       action === "commit" ||
       action === "rollback" ||
+      action === "rewind" ||
+      action === "mark" ||
       action === "discard";
     t.running = crypto.randomUUID();
     t.error = "";
     try {
-      const reply = await api<WritePlan & { written: number }>("sql_session", {
+      const reply = await api<
+        WritePlan & {
+          written: number;
+          points?: number;
+          notice?: string;
+          recovered?: boolean;
+        }
+      >("sql_session", {
         request: {
           tab: t.key,
           id: t.id,
@@ -535,6 +594,21 @@ export const useWorkspace = defineStore("workspace", () => {
           token: approval.value?.plan?.token || "",
         },
       });
+      if (reply.recovered) {
+        t.error =
+          "当前语句执行失败，已撤销本条语句，事务仍在进行。请检查语法、权限和约束";
+        message.error(t.error);
+        return;
+      }
+      if (reply.notice) return message.info(reply.notice);
+      if (action === "mark" || action === "rewind") {
+        t.points = reply.points;
+        if (action === "rewind") t.outdated = true;
+        message.success(
+          (action === "mark" ? "已建立" : "已回到") + "保存点 " + reply.points,
+        );
+        return;
+      }
       if (action === "preview") {
         if (tabs.value.includes(t) && !approval.value) {
           activateTab(t.key);
@@ -560,6 +634,7 @@ export const useWorkspace = defineStore("workspace", () => {
           return;
         }
         t.manual = true;
+        t.points = 0;
       }
       if (action === "commit" || action === "rollback") t.manual = false;
       if (action === "apply") {
@@ -600,6 +675,7 @@ export const useWorkspace = defineStore("workspace", () => {
     selection?: string,
     refreshing = false,
     script?: { sql: string[]; args: unknown[] },
+    auto = false,
   ) {
     if (prompt.value) return;
     const structure = t.view === "design";
@@ -709,6 +785,12 @@ export const useWorkspace = defineStore("workspace", () => {
                     ? browseArgs(t)
                     : text,
               });
+      if (t.manual && "recovered" in output && output.recovered) {
+        t.error = "当前语句执行失败，事务仍在进行。请检查语法、权限和约束";
+        t.outdated = true;
+        message.error(t.error);
+        return;
+      }
       if (structure && (output.object !== t.object || !output.fields?.length))
         throw Error("未能读取当前表的结构");
       if (!refreshing) {
@@ -769,19 +851,27 @@ export const useWorkspace = defineStore("workspace", () => {
     } finally {
       t.ms = Math.max(1, Math.round(performance.now() - start));
       if (
+        !auto &&
         t.view === "query" &&
         tabs.value.includes(t) &&
-        mask(text) === text &&
-        !/password|passwd|token|secret|auth\s|密钥|密码/i.test(text)
+        safeDraft(text)
       ) {
+        const project = hub.owner(t.id);
+        const now = new Date();
         history.value.unshift({
+          project,
+          at: now.getTime(),
           id: t.id,
-          time: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+          time: now.toLocaleTimeString("zh-CN", { hour12: false }),
           text,
           ms: t.ms,
           ok: !t.error,
         });
-        history.value.length = Math.min(50, history.value.length);
+        let count = 0;
+        const overflow = history.value.findIndex(
+          (h) => h.project === project && ++count > 500,
+        );
+        if (overflow >= 0) history.value.splice(overflow, 1);
       }
       controllers.delete(requestId);
       t.running = undefined;
@@ -904,6 +994,7 @@ export const useWorkspace = defineStore("workspace", () => {
     if (c.id === "demo" || busy(c.id)) return;
     loading.value.push(c.id);
     try {
+      if (c.remembered) await checkUnlockedProject(hub.owner(c.id));
       const catalog = await api<Catalog>("execute", {
         requestId: crypto.randomUUID(),
         id: c.id,
@@ -922,14 +1013,55 @@ export const useWorkspace = defineStore("workspace", () => {
       loading.value = loading.value.filter((k) => k !== c.id);
     }
   }
+  async function scanRedis(id: string, t?: Tab) {
+    const catalog = catalogs[id],
+      previous = t?.result;
+    const cursor = t ? previous?.redisCursor : catalog?.redisCursor;
+    if (!cursor || busy(id) || t?.running || (t && t.id !== id)) return;
+    loading.value.push(id);
+    try {
+      const page = await api<Result>("execute", {
+        id,
+        requestId: crypto.randomUUID(),
+        action: "redis_scan",
+        text: JSON.stringify([cursor, t?.executed ?? "*"]),
+      });
+      if (t && (t.result !== previous || !tabs.value.includes(t))) return;
+      if (!t && catalogs[id] !== catalog) return;
+      const values = page.rows.map((row) => row[0] as string);
+      if (t && previous) {
+        const seen = new Set(previous.rows.map((row) => row[0]));
+        previous.rows.push(
+          ...displayResult(page).rows.filter((row) => !seen.has(row[0])),
+        );
+        previous.redisCursor = page.redisCursor;
+        previous.skipped = (previous.skipped || 0) + (page.skipped || 0);
+        previous.more = page.more;
+      } else {
+        catalog.objects = Array.from(
+          new Set([...catalog.objects, ...values]),
+        ).sort();
+        catalog.redisCursor = page.redisCursor;
+        catalog.skipped = (catalog.skipped || 0) + (page.skipped || 0);
+      }
+    } catch (e) {
+      message.error(String(e));
+    } finally {
+      loading.value = loading.value.filter((k) => k !== id);
+    }
+  }
   function resetConnection(id: string, changed: boolean) {
     for (const key of Object.keys(status))
       if (parentId(key) === id) delete status[key];
     for (const key of Object.keys(catalogs))
       if (parentId(key) === id) delete catalogs[key];
-    if (changed) clearScopes(id);
     if (changed) {
-      history.value = history.value.filter((h) => h.id !== id);
+      clearScopes(id);
+      presets.value = presets.value.filter((f) => parentId(f.id) !== id);
+      favorites.value = favorites.value.filter((f) => parentId(f.id) !== id);
+    }
+    if (changed) {
+      history.value = history.value.filter((h) => parentId(h.id) !== id);
       closed.value = closed.value.filter((t) => t.id !== id);
       invalidate(id);
     }
@@ -938,8 +1070,48 @@ export const useWorkspace = defineStore("workspace", () => {
     for (const key of scopedIds)
       if (parentId(key) === id) scopedIds.delete(key);
     closed.value = closed.value.filter((t) => parentId(t.id) !== id);
-    history.value = history.value.filter((t) => parentId(t.id) !== id);
+
     if (parentId(lastId.value) === id) lastId.value = "demo";
+  }
+  async function lockProject(project: string) {
+    if (hub.project !== project) throw Error("当前项目已切换，请重新确认");
+    const assets = new Set(
+      hub.state.assets.filter((a) => a.project === project).map((a) => a.id),
+    );
+    if (
+      hub.opened.some(
+        (t) =>
+          assets.has(t.assetId) || t.paneHosts?.some((id) => assets.has(id)),
+      )
+    )
+      throw Error("请先关闭该项目的服务器、Docker 或模型标签页");
+    const ids = new Set(
+      saved.value.filter((c) => hub.owner(c.id) === project).map((c) => c.id),
+    );
+    const group = tabs.value.filter((t) => ids.has(parentId(t.id)));
+    if (
+      [...ids].some(busyFamily) ||
+      group.some(
+        (t) =>
+          t.manual ||
+          t.submitting ||
+          t.streaming ||
+          t === approval.value?.tab ||
+          dirtyTab(t),
+      )
+    )
+      throw Error(
+        "请先保存当前项目的修改，等待查询完成并处理未结束的事务或预览",
+      );
+    await api("project_lock_current", { project });
+    unlocked.delete(project);
+    // 不将已锁定项目的 SQL 放回「重新打开」列表，也不自动运行其他项目的过期查询。
+    if (tab.value && group.includes(tab.value)) {
+      active.value = "";
+      if (!hub.page) hub.overview(project);
+    }
+    discard(group, false);
+    for (const id of ids) resetConnection(id, true);
   }
   function disconnect(c: Connection, remove = false) {
     if (loading.value.some((id) => parentId(id) === c.id))
@@ -955,18 +1127,29 @@ export const useWorkspace = defineStore("workspace", () => {
   async function finishDisconnect(c: Connection, remove: boolean) {
     try {
       await api("disconnect", { id: c.id, remove });
-      resetConnection(c.id, false);
+      resetConnection(c.id, remove);
       discard(
         tabs.value.filter((t) => parentId(t.id) === c.id),
         false,
       );
       clearScopes(c.id);
-      if (remove) await inventory();
+      if (remove) {
+        presets.value = presets.value.filter((f) => parentId(f.id) !== c.id);
+        favorites.value = favorites.value.filter(
+          (f) => parentId(f.id) !== c.id,
+        );
+        await inventory();
+      }
     } catch (e) {
       message.error(String(e));
     }
   }
-  async function preview(c: Connection, object: string, design = false) {
+  async function preview(
+    c: Connection,
+    object: string,
+    design = false,
+    related?: { sourceTab: string; rules: GridPreset["rules"] },
+  ) {
     if (mask(object) !== object) {
       message.warning("对象名称含敏感信息，已限制自动预览");
       return;
@@ -980,9 +1163,13 @@ export const useWorkspace = defineStore("workspace", () => {
     if (tablePage) {
       const view = design ? "design" : "data";
       const existing = tabs.value.find(
-        (t) => t.id === c.id && t.view === view && t.object === object,
+        (t) =>
+          !t.sourceTab &&
+          t.id === c.id &&
+          t.view === view &&
+          t.object === object,
       );
-      if (existing) {
+      if (existing && !related) {
         hub.database(c.id);
         active.value = existing.key;
         if (!existing.result) await refresh();
@@ -1007,7 +1194,15 @@ export const useWorkspace = defineStore("workspace", () => {
     if (type === "mongo") sql = object + "\n{}";
     if (type === "redis") sql = object.replace(/[?*\[\]\\]/g, "\\$&");
     if (tablePage) {
-      create(c.id, object, sql, { view: "data", object });
+      create(c.id, related ? object + " · 关联" : object, sql, {
+        view: "data",
+        object,
+        sourceTab: related?.sourceTab,
+      });
+      if (related) {
+        if (tab.value?.sourceTab !== related.sourceTab) return;
+        tab.value.fieldFilter = related.rules;
+      }
       await refresh();
     } else {
       create(c.id, object, sql, {
@@ -1044,6 +1239,8 @@ export const useWorkspace = defineStore("workspace", () => {
     requestDelete,
     invalidate,
     resetConnection,
+    scanRedis,
+    lockProject,
     databases,
     schemas,
     queryTargets,
@@ -1068,6 +1265,10 @@ export const useWorkspace = defineStore("workspace", () => {
     tab,
     current,
     history,
+    mergeHistory,
+    presets,
+    favorites,
+    keepHistory,
     dark,
     pane,
     theme,

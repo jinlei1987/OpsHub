@@ -4,10 +4,33 @@ import { Input as AInput, Modal as AModal, message } from "ant-design-vue";
 import { RE2JS } from "re2js";
 import { api } from "../../api/client";
 import { mask, isSensitiveName } from "../../api/privacy";
+import { useOps } from "../../stores/ops";
+const hub = useOps();
+const selectedSession = ref(""),
+  merged = ref(false),
+  errorsOnly = ref(false);
+const hosts = computed(() => {
+  const origin = hub.state.assets.find(
+    (a) =>
+      a.id === hub.shells.find((h) => h.session === props.session)?.assetId,
+  );
+  if (!origin) return [];
+  return hub.shells.flatMap((h) => {
+    const a = hub.state.assets.find(
+      (a) =>
+        a.id === h.assetId &&
+        a.project === origin.project &&
+        a.env === origin.env,
+    );
+    return a ? [{ id: h.session, label: mask(a.name) + " · " + h.number }] : [];
+  });
+});
 const props = defineProps<{ session: string; visible: boolean }>();
 const files = ref<
   {
     path: string;
+    session: string;
+    label: string;
     lines: string[];
     error: string;
     offset?: number;
@@ -71,6 +94,25 @@ const panels = computed(() =>
     };
   }),
 );
+const mergedLines = computed(() =>
+  panels.value
+    .flatMap((f, index) => {
+      let stamp = Number.NEGATIVE_INFINITY;
+      return f.lines.map((line) => {
+        const text = line.before + line.match + line.after;
+        const match = text.match(
+          /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?/,
+        );
+        if (match) {
+          const t = Date.parse(match[0].replace(" ", "T").replace(",", "."));
+          if (Number.isFinite(t)) stamp = t;
+        }
+        return { ...line, index, label: f.label, path: f.path, stamp };
+      });
+    })
+    .filter((l) => !errorsOnly.value || l.bad)
+    .sort((a, b) => a.stamp - b.stamp),
+);
 let revision = 0,
   timer: ReturnType<typeof setTimeout> | undefined;
 function safeLine(line: string) {
@@ -98,9 +140,11 @@ const filtered = computed(() => {
     );
   });
 });
-async function history(input: string, more = false) {
+let historySession = "";
+async function history(input: string, more = false, session = props.session) {
   if (reading.value) return;
   if (!more) {
+    historySession = session;
     archive.value = input;
     older.value = [];
     before.value = 0;
@@ -110,7 +154,7 @@ async function history(input: string, more = false) {
   const i = input.lastIndexOf("/");
   try {
     const page = await api<{ lines: string[]; before: number }>("ssh_files", {
-      session: props.session,
+      session: historySession,
       request: {
         action: "history",
         remote: input.slice(0, i) || "/",
@@ -127,7 +171,7 @@ async function history(input: string, more = false) {
     reading.value = false;
   }
 }
-function add(input: string) {
+function add(input: string, session = props.session) {
   const name = input.trim();
   if (
     !/^\/.*[^/]$/.test(name) ||
@@ -135,10 +179,16 @@ function add(input: string) {
     name.split("/").some((part) => part === ".." || part === ".")
   )
     return message.warning("请输入远端文件的绝对路径");
-  if (name.endsWith(".gz")) return void history(name);
-  if (files.value.some((f) => f.path === name)) return;
+  if (name.endsWith(".gz")) return void history(name, false, session);
+  if (files.value.some((f) => f.path === name && f.session === session)) return;
   if (files.value.length >= 4) return message.warning("最多同时跟踪 4 个文件");
-  files.value.push({ path: name, lines: [], error: "" });
+  files.value.push({
+    session,
+    label: hosts.value.find((h) => h.id === session)?.label || "当前主机",
+    path: name,
+    lines: [],
+    error: "",
+  });
   path.value = "";
   paused.value = false;
   restart();
@@ -167,7 +217,7 @@ async function refresh(v: number) {
           reset: boolean;
           partial: boolean;
         }>("ssh_files", {
-          session: props.session,
+          session: f.session,
           request: {
             action: "tail",
             offset: f.offset,
@@ -211,6 +261,20 @@ async function refresh(v: number) {
       .forEach((el) => (el.scrollTop = el.scrollHeight));
 }
 watch([() => props.visible, paused], restart);
+watch(
+  () => props.session,
+  () => {
+    stop();
+    files.value = [];
+    archive.value = "";
+    selectedSession.value = "";
+    older.value = [];
+  },
+);
+watch(hosts, () => {
+  if (!hosts.value.some((h) => h.id === selectedSession.value))
+    selectedSession.value = "";
+});
 onBeforeUnmount(stop);
 </script>
 <template>
@@ -237,12 +301,47 @@ onBeforeUnmount(stop);
     <pre class="archive">{{ filtered.join("\n") }}</pre>
   </a-modal>
   <section class="logs" ref="area">
+    <header class="op-line" v-if="hosts.length > 1 || files.length">
+      <select aria-label="日志主机" v-model="selectedSession">
+        <option value="">当前主机</option>
+        <option
+          v-for="h in hosts.filter((h) => h.id !== session)"
+          :key="h.id"
+          :value="h.id"
+        >
+          {{ h.label }}
+        </option>
+      </select>
+      <button :aria-pressed="merged" @click="merged = !merged">
+        合并时间线
+      </button>
+      <label v-if="merged"
+        ><input type="checkbox" v-model="errorsOnly" />仅异常</label
+      >
+      <small v-if="merged"
+        >按日志时间排序，缺少时间沿用上行，未注明时区按本机时间。</small
+      >
+      <button
+        v-if="merged"
+        @click="
+          files = [];
+          stop();
+        "
+      >
+        停止全部
+      </button>
+    </header>
     <header class="op-line">
       <a-input
         v-model:value="path"
         placeholder="远端日志绝对路径"
-        @press-enter="add(path)"
-      /><button @click="add(path)" :disabled="!path">跟踪</button>
+        @press-enter="add(path, selectedSession || session)"
+      /><button
+        @click="add(path, selectedSession || session)"
+        :disabled="!path"
+      >
+        跟踪
+      </button>
       <a-input
         v-model:value="search"
         placeholder="搜索日志"
@@ -264,13 +363,21 @@ onBeforeUnmount(stop);
     <p v-if="!files.length">
       输入日志路径，或从文件管理的「更多」菜单选择「跟踪日志」。
     </p>
+    <article v-else-if="merged">
+      <template v-for="f in files" :key="f.session + f.path"
+        ><small v-if="f.error" role="alert"
+          >{{ f.label }} · {{ mask(f.error) }}</small
+        ></template
+      >
+      <pre><span v-for="(line,n) in mergedLines" :key="n" :class="{bad:line.bad}"><b :title="mask(line.path)" :class="'host'+line.index">{{line.label}} · {{mask(line.path.split('/').pop()||'')}}</b> {{line.before}}<mark v-if="line.match">{{line.match}}</mark>{{line.after}}</span></pre>
+    </article>
     <div v-else class="streams">
-      <article v-for="(f, i) in panels" :key="f.path">
+      <article v-for="(f, i) in panels" :key="f.session + f.path">
         <header class="op-line">
-          <b :title="mask(f.path)">{{ mask(f.path) }}</b><span
-            class="spacer"
-          />{{ f.rotated ? "已轮转 · " : "" }}{{ f.lines.length }} 行<button
-            @click="history(f.path)"
+          <b :title="mask(f.path)">{{ f.label }} · {{ mask(f.path) }}</b
+          ><span class="spacer" />{{ f.rotated ? "已轮转 · " : ""
+          }}{{ f.lines.length }} 行<button
+            @click="history(f.path, false, f.session)"
           >
             历史</button
           ><button
@@ -290,6 +397,18 @@ onBeforeUnmount(stop);
   </section>
 </template>
 <style scoped>
+.host0 {
+  color: var(--accent);
+}
+.host1 {
+  color: var(--green);
+}
+.host2 {
+  color: var(--secondary);
+}
+.host3 {
+  color: var(--ink);
+}
 .archive {
   height: 56vh;
   overflow: auto;

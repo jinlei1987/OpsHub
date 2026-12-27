@@ -10,6 +10,52 @@ import java.util.*;
 
 final class Browse {
     // 仅由表标签调用，SQL 由目录字段和绑定参数生成，不改写查询编辑器的内容。
+    // 只用主键做参数化定位，返回版本供既有批量编辑流程再次核对。
+    static Map<String,Object> matches(Connection db,Target target,JsonNode req) throws SQLException {
+        db.setReadOnly(true);
+        var t = Table.parse(target, req.path("object").asText());
+        t.verify(db,true);
+        var fields = ColumnInfo.describe(db,t);
+        var keys = fields.stream().filter(ColumnInfo::primary).toList();
+        var input = req.path("keys");
+        require(!keys.isEmpty() && fields.size()<=128 && input.isArray() && input.size()<=100
+                && keys.stream().noneMatch(k->ColumnInfo.sensitive(k.name())), "需要可核对的主键，每批最多 100 行");
+        var where = String.join(" AND ", keys.stream().map(k -> t.quote(k.name())+" = ?").toList());
+        var rows = new ArrayList<List<String>>();
+        var versions = new ArrayList<String>();
+        var indices = new ArrayList<Integer>();
+        int bytes = 0;
+        try (var ps = db.prepareStatement("SELECT * FROM "+t.sqlName()+" WHERE "+where+" LIMIT 2")) {
+            ps.setQueryTimeout(8);
+            for (int i=0;i<input.size();i++) {
+                for (int j=0;j<keys.size();j++) {
+                    var key = keys.get(j);
+                    var value = input.get(i).path(key.name());
+                    require(value.isTextual(),"主键不完整");
+                    RowEdit.bind(ps,j+1,key,value.asText(),t.mysql());
+                }
+                try (var rs = ps.executeQuery()) {
+                    if (!rs.next()) continue;
+                    var row = new ArrayList<String>();
+                    require(rs.getMetaData().getColumnCount()==fields.size(),"表结构已变化");
+                    for (int j=1;j<=fields.size();j++) {
+                        require(fields.get(j-1).name().equals(rs.getMetaData().getColumnLabel(j)),"字段顺序已变化");
+                        String v=rs.getString(j);
+                        bytes+=v==null?0:v.length();
+                        require(bytes<=1000000,"原记录过大，请缩小导入范围");
+                        row.add(v);
+                    }
+                    require(!rs.next(),"主键定位不唯一");
+                    indices.add(i);
+                    versions.add(TableEdit.version(row));
+                    rows.add(row);
+                }
+            }
+        }
+        return Map.of("columns",fields.stream().map(ColumnInfo::name).toList(),"rows",rows,
+                      "indices",indices,"versions",versions);
+    }
+
     static Map<String, Object> page(Connection db, Target target, JsonNode req)
             throws SQLException {
         String object = req.path("object").asText();

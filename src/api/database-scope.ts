@@ -30,7 +30,9 @@ export function resolveScope(roots: Connection[], id: string) {
   if (
     rest !== undefined ||
     !validNamespace(db) ||
-    !["mysql", "postgres"].includes(root.profile.kind) ||
+    !["mysql", "postgres", "redis"].includes(root.profile.kind) ||
+    (root.profile.kind === "redis" &&
+      (!/^(0|[1-9]\d*)$/.test(db) || Number(db) > 65535)) ||
     (schema !== undefined &&
       (root.profile.kind !== "postgres" || !validNamespace(schema, true)))
   )

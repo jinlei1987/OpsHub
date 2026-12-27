@@ -5,7 +5,12 @@ import { mask } from "../../api/privacy";
 import { useOps } from "../../stores/ops";
 const hub = useOps();
 const props = withDefaults(
-  defineProps<{ label?: string; disabled: boolean; modelValue: string }>(),
+  defineProps<{
+    label?: string;
+    exclude?: string;
+    disabled: boolean;
+    modelValue: string;
+  }>(),
   { label: "所属项目" },
 );
 const emit = defineEmits<{ "update:modelValue": [string] }>();
@@ -34,7 +39,9 @@ function choose(id: string) {
       option-filter-prop="label"
       placeholder="请选择项目"
       :options="
-        hub.resourceProjects.map((p) => ({ value: p.id, label: mask(p.name) }))
+        hub.resourceProjects
+          .filter((p) => hub.projectScope(p.id) !== exclude)
+          .map((p) => ({ value: p.id, label: mask(p.name) }))
       "
       @change="(v) => choose(String(v))"
     />

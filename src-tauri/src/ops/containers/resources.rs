@@ -93,6 +93,19 @@ async fn batch(e: &Engine, action: &str, o: &Options) -> Result<Value> {
 pub(super) async fn execute(e: &Engine, action: &str, o: &Options) -> Result<Value> {
     let filter;
     let args = match action {
+        "diskSummary" => vec![
+            "system",
+            "df",
+            "--format",
+            r#"{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"#,
+        ],
+        "diskImages" => vec![
+            "system",
+            "df",
+            "-v",
+            "--format",
+            r#"{{range .Images}}{{.Repository}}\t{{.Tag}}\t{{.Containers}}\t{{.UniqueSize}}\t{{.SharedSize}}\t{{.ID}}\n{{end}}"#,
+        ],
         "images" => vec![
             "image",
             "ls",
@@ -101,7 +114,19 @@ pub(super) async fn execute(e: &Engine, action: &str, o: &Options) -> Result<Val
             r#"{{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}\t{{.ID}}"#,
         ],
         "pull" => vec!["pull", image(&o.image)?],
-        "removeImage" => {
+        "pruneCache" => vec!["builder", "prune", "--filter", "until=168h", "--force"],
+        "removeImage" | "cleanImage" => {
+            if action == "cleanImage" {
+                let used = e
+                    .run(
+                        &["ps", "-aq", "--filter", &format!("ancestor={}", o.revision)],
+                        &[],
+                    )
+                    .await?;
+                if !used.out.is_empty() {
+                    return Err("已有容器引用该镜像，已跳过".into());
+                }
+            }
             let reference = image(&o.image)?;
             let current = e
                 .run(&["image", "inspect", "--format", "{{.Id}}", reference], &[])
@@ -162,24 +187,7 @@ pub(super) async fn execute(e: &Engine, action: &str, o: &Options) -> Result<Val
                 json!({"rows":list.iter().map(|p|["Name","Status","ConfigFiles"].map(|k|p[k].as_str().unwrap_or(""))).collect::<Vec<_>>() }),
             );
         }
-        "deploy" => {
-            let project = name(&o.name)?;
-            if o.text.trim().is_empty() {
-                return Err("配置为空".into());
-            }
-            let args = ["compose", "-p", project, "-f", "-"];
-            let command = |tail: &[&'static str]| {
-                let mut cmd = args.to_vec();
-                cmd.extend_from_slice(tail);
-                cmd
-            };
-            e.run(&command(&["config", "-q"]), o.text.as_bytes())
-                .await
-                .map_err(|_| "Compose 配置校验失败，请核对环境变量和路径")?;
-            e.run(&command(&["up", "-d", "--no-build"]), o.text.as_bytes())
-                .await?;
-            return Ok(json!({"ok":true}));
-        }
+        "deployPlan" | "deploy" => return deployment::execute(e, o, action == "deploy").await,
         _ => return batch(e, action, o).await,
     };
     let output = e.run(&args, &[]).await?;

@@ -46,15 +46,16 @@ impl<'a> Journal<'a> {
             .map_err(|_| ERROR)?;
         Ok(Record { db: self.db, id })
     }
-    pub fn list(&self, page: u32) -> Result<Value> {
+    pub fn list(&self, page: u32, container: &str) -> Result<Value> {
         let db = self.db.open()?;
         let query = "SELECT id,created_at,name,previous_image,next_image,previous_digest,
                     next_digest,rollback,outcome,result_id,container_id
              FROM dh_ops_release WHERE scope=?1 AND deleted=0 AND user_deleted=0
+             AND (?3='' OR result_id=?3 OR container_id=?3)
              ORDER BY created_at DESC,rowid DESC LIMIT 51 OFFSET ?2";
         let mut stmt = db.prepare(query).map_err(|_| FAILURE)?;
         let rows = stmt
-            .query_map(params![self.scope, u64::from(page) * 50], |r| {
+            .query_map(params![self.scope, u64::from(page) * 50, container], |r| {
                 let text = |i: usize| r.get::<_, String>(i);
                 Ok(json!({
                     "id":text(0)?, "time":format!("{}Z",text(1)?.replace(' ',"T")),
@@ -120,6 +121,11 @@ mod tests {
             .unwrap()
             .finish(&Ok(json!({"created":"c","failed":true})))
             .unwrap();
+        assert_eq!(
+            log.list(0, "b").unwrap()["rows"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(log.list(0, "missing").unwrap()["rows"], json!([]));
         log.begin(&entry).unwrap();
         let db = Repository(path.clone());
         db.init_ops().unwrap();
@@ -127,7 +133,7 @@ mod tests {
             db: &db,
             scope: "store".into(),
         }
-        .list(0)
+        .list(0, "")
         .unwrap();
         assert_eq!(history["rows"][0]["status"], 0);
         assert_eq!(history["rows"][1]["status"], 3);
@@ -139,7 +145,7 @@ mod tests {
                 db: &db,
                 scope: "other".into()
             }
-            .list(0)
+            .list(0, "")
             .unwrap()["rows"],
             json!([])
         );

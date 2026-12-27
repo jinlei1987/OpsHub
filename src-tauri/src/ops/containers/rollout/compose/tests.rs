@@ -274,7 +274,7 @@ async fn cycle(e: &Engine, o: &mut Options, fail: bool) -> Result<()> {
         scope: o.project.clone(),
     };
     let updated = execute_with_log(e, "composeUpdate", &id, o, Some(&journal)).await?;
-    let recorded = journal.list(0)?;
+    let recorded = journal.list(0, "")?;
     if recorded["rows"][0]["status"] != if fail { 3 } else { 1 }
         || recorded["rows"][0]["created"] != updated["created"]
         || recorded.to_string().contains("private-")
@@ -338,7 +338,7 @@ async fn cycle(e: &Engine, o: &mut Options, fail: bool) -> Result<()> {
         let preview = execute(e, "composeRollbackPreview", active, o).await?;
         authorize(o, &preview)?;
         let result = execute_with_log(e, "composeRollback", active, o, Some(&journal)).await?;
-        let history = journal.list(0)?;
+        let history = journal.list(0, "")?;
         if history["rows"][0]["rollback"] != true
             || history["rows"][0]["beforeId"] != history["rows"][1]["afterId"]
             || history["rows"][0]["afterId"] != history["rows"][1]["beforeId"]

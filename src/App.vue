@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import SqlTransaction from "./modules/sql-transaction.vue";
+import DatabaseTools from "./modules/database-tools.vue";
 import DatabaseDiagnostics from "./modules/database-diagnostics.vue";
+import NosqlInspect from "./modules/nosql-inspect.vue";
 import { shortcut, windows } from "./api/client";
 import { ref, computed, onMounted, onBeforeUnmount, watch } from "vue";
 import {
@@ -26,7 +28,6 @@ import {
   Undo2,
   FolderKanban,
   Sparkles,
-  ArrowUpRight,
   CheckCircle2,
   CircleAlert,
   Maximize2,
@@ -49,6 +50,7 @@ import { OBJECT_TYPES } from "./modules/object-types";
 import WorkspaceTabs from "./modules/WorkspaceTabs.vue";
 import Connections from "./modules/Connections.vue";
 import RecycleBin from "./modules/RecycleBin.vue";
+import QueryHistory from "./modules/query-history.vue";
 import QueryArchive from "./modules/QueryArchive.vue";
 import ScriptRunner from "./modules/ScriptRunner.vue";
 import Results from "./modules/Results.vue";
@@ -59,6 +61,11 @@ import icon from "../src-tauri/icons/opshub.svg";
 import { useOps } from "./stores/ops";
 import { mask } from "./api/privacy";
 import OpsPanel from "./modules/ops/OpsPanel.vue";
+import { recoveryPrompt } from "./api/project-access";
+import ProjectRecovery from "./modules/ops/project-recovery.vue";
+import Center from "./modules/activity-center.vue";
+import { ListChecks, Search as GlobalSearch } from "lucide-vue-next";
+const center = ref<InstanceType<typeof Center>>();
 import ProjectAccess from "./modules/ops/ProjectAccess.vue";
 import OpsForms from "./modules/ops/OpsForms.vue";
 import "./styles/ops.css";
@@ -84,6 +91,7 @@ const sql = computed(() => !["mongo", "redis"].includes(engine.value));
 const width = ref(Number(localStorage.getItem("sidebar-width")) || 248),
   ratio = ref(Number(localStorage.getItem("editor-height")) || 39);
 const shortcuts = [
+  ["全局搜索", shortcut("⌘ K")],
   ["新建连接 / 在 AI 中心添加模型服务", shortcut("⌘ N")],
   ["新建查询", shortcut("⌘ T")],
   ["运行查询或选中内容", shortcut("⌘ Enter")],
@@ -125,19 +133,6 @@ function openQuery() {
 }
 const { remember: rememberWorkspace, start: startWorkspace } =
   useWorkspaceSnapshot();
-const historyText = ref(""),
-  historyStatus = ref("all");
-const historyRows = computed(() =>
-  ws.history.filter(
-    (h) =>
-      (historyStatus.value === "all" ||
-        h.ok === (historyStatus.value === "ok")) &&
-      [h.text, ws.connectionName(h.id), h.time]
-        .join(" ")
-        .toLowerCase()
-        .includes(historyText.value.toLowerCase()),
-  ),
-);
 const dirty = computed(
   () =>
     !!hub.live.length ||
@@ -179,7 +174,8 @@ function keydown(e: KeyboardEvent) {
   )
     return;
   const key = e.key.toLowerCase();
-  if (hub.ai && ["n", "t", "h"].includes(key)) {
+  if (key === "k") center.value?.show("search");
+  else if (hub.ai && ["n", "t", "h"].includes(key)) {
     if (key !== "n") return;
     hub.edit("model");
   } else if (key === "n") side.value?.newConnection();
@@ -254,7 +250,8 @@ onMounted(async () => {
       hub.overview(previous);
     void startWorkspace();
   });
-  ws.run();
+  // 离线示例的后台首屏加载不应在恢复历史后插入一条新查询。
+  if (ws.tab?.id === "demo") void ws.refresh(true);
   window.addEventListener("keydown", keydown, true);
   if (desktop) {
     const { listen } = await import("@tauri-apps/api/event");
@@ -329,6 +326,20 @@ onBeforeUnmount(() => {
             <Sparkles />
           </button>
           <div class="spacer" />
+          <button
+            :title="shortcut('全局搜索 ⌘ K')"
+            aria-label="全局搜索"
+            @click="center?.show('search')"
+          >
+            <GlobalSearch />
+          </button>
+          <button
+            title="任务中心"
+            aria-label="任务中心"
+            @click="center?.show('tasks')"
+          >
+            <ListChecks />
+          </button>
           <button title="快捷键" @click="keys = true"><Keyboard /></button>
           <button :title="ws.dark ? '浅色模式' : '深色模式'" @click="ws.theme">
             <component :is="ws.dark ? Sun : Moon" />
@@ -355,6 +366,10 @@ onBeforeUnmount(() => {
             <button @click="transfer?.show()">
               <ArrowRightLeft />数据传输
             </button>
+            <NosqlInspect
+              v-if="desktop && ['redis', 'mongo'].includes(engine)"
+            />
+            <DatabaseTools v-if="desktop" />
             <DatabaseDiagnostics
               v-if="desktop && ['mysql', 'postgres'].includes(engine)"
               :statement="() => editor?.statement() || ''"
@@ -530,7 +545,11 @@ onBeforeUnmount(() => {
           <span>SSH 会话 {{ hub.live.length }}</span></template
         >
         <template v-else>
-          <i /><b>{{ ws.current.profile.name }}</b
+          <strong v-if="ws.current.profile.env === 'prod'" class="failure"
+            >⚠ 生产环境 ·</strong
+          ><b v-if="ws.current.profile.readOnly">只读保护 ·</b><i /><b>{{
+            ws.current.profile.name
+          }}</b
           ><span
             >{{ titleOf(ws.current) }} ·
             {{
@@ -595,46 +614,26 @@ onBeforeUnmount(() => {
         <span class="rule" /><span title="OpsHub 版本">v{{ version }}</span>
       </footer>
     </div>
+    <Center ref="center" />
     <ProjectAccess />
+    <ProjectRecovery v-if="recoveryPrompt" />
     <OpsForms />
     <a-drawer
       title="执行历史"
       :open="historyOpen"
       @close="historyOpen = false"
-      width="420"
-      ><p class="muted">仅保留当前会话最近 50 条，点击可在新标签页打开。</p>
+      width="540"
+    >
       <label v-if="desktop"
         ><input v-model="rememberWorkspace" type="checkbox" />
         本机加密保存查询草稿和 SSH 布局，重启恢复</label
       >
       <QueryArchive v-if="desktop" @close="historyOpen = false" />
-      <div class="history-tools">
-        <input
-          type="search"
-          v-model="historyText"
-          placeholder="查找 SQL、连接或时间"
-        /><select v-model="historyStatus">
-          <option value="all">全部</option>
-          <option value="ok">成功</option>
-          <option value="error">失败</option>
-        </select>
-      </div>
-      <p v-if="!historyRows.length">暂无历史记录</p>
-      <button
-        v-for="(h, i) in historyRows"
-        :key="i"
-        class="history"
-        @click="
-          ws.create(h.id, undefined, h.text);
-          historyOpen = false;
-        "
-      >
-        <span :class="h.ok ? 'success' : 'failure'"
-          >{{ ws.connectionName(h.id) }} · {{ h.time }} · {{ h.ms }} ms
-          <ArrowUpRight
-        /></span>
-        <code>{{ h.text }}</code>
-      </button>
+      <QueryHistory
+        v-if="historyOpen"
+        :remember="rememberWorkspace"
+        @close="historyOpen = false"
+      />
     </a-drawer>
     <a-modal v-model:open="keys" title="键盘快捷键" :footer="null"
       ><div class="shortcut" v-for="s in shortcuts" :key="s[0]">

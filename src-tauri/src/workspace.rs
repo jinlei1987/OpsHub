@@ -131,7 +131,25 @@ pub async fn query_archive(
 
 // 本机草稿独立于查询历史，固定路径、独立 AAD，原子替换后才丢弃旧快照。
 #[tauri::command]
+pub fn monitor_snapshot(
+    service: tauri::State<'_, crate::service::Service>,
+    content: Option<String>,
+    project: String,
+) -> Result<Option<String>, String> {
+    snapshot(true, None, service, content, project)
+}
+#[tauri::command]
 pub fn workspace_snapshot(
+    draft: Option<String>,
+    service: tauri::State<'_, crate::service::Service>,
+    content: Option<String>,
+    project: String,
+) -> Result<Option<String>, String> {
+    snapshot(false, draft, service, content, project)
+}
+fn snapshot(
+    monitor: bool,
+    draft: Option<String>,
     service: tauri::State<'_, crate::service::Service>,
     content: Option<String>,
     project: String,
@@ -144,8 +162,31 @@ pub fn workspace_snapshot(
             .map_err(|_| "项目无效")?
             .to_string()
     };
-    let path = service.db.0.with_extension(format!("{name}.workspace"));
-    let aad = &format!("opshub-workspace-v2/{project}");
+
+    let is_file = draft.is_some() || monitor;
+    let (suffix, identity) = if monitor {
+        crate::project_keys::guard(&project)?;
+        (
+            format!("{name}.monitor"),
+            format!("ops-monitor-v1/{project}"),
+        )
+    } else if let Some(d) = draft {
+        crate::project_keys::guard(&project)?;
+        if d.len() != 64 || !d.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("无效草稿".into());
+        }
+        (
+            format!("{name}.{d}.ssh-draft"),
+            format!("ssh-file/{project}/{d}"),
+        )
+    } else {
+        (
+            format!("{name}.workspace"),
+            format!("opshub-workspace-v2/{project}"),
+        )
+    };
+    let path = service.db.0.with_extension(suffix);
+    let aad = &identity;
     let fail = "无法读写加密工作区";
     let _guard = service
         .bin
@@ -161,8 +202,16 @@ pub fn workspace_snapshot(
             }
             return Ok(None);
         }
-        if name.len() > 2_000_000 {
-            return Err("工作区草稿超过 2 MB".into());
+        if name.len()
+            > if monitor {
+                6_000_000
+            } else if is_file {
+                12_000_000
+            } else {
+                2_000_000
+            }
+        {
+            return Err("草稿超过存储上限".into());
         }
         let bytes = vault.seal(
             aad,
@@ -180,7 +229,8 @@ pub fn workspace_snapshot(
         temp.persist(path).map_err(|_| fail)?;
         return Ok(None);
     }
-    let path = if !path.try_exists().map_err(|_| fail)?
+    let path = if !is_file
+        && !path.try_exists().map_err(|_| fail)?
         && crate::project_keys::get(&project, "dev.datahub.recycle", "master-v1").is_ok()
     {
         service.db.0.with_extension("workspace")
@@ -191,7 +241,7 @@ pub fn workspace_snapshot(
         return Ok(None);
     }
     let meta = std::fs::symlink_metadata(&path).map_err(|_| fail)?;
-    if !meta.is_file() || meta.len() > 8_100_000 {
+    if !meta.is_file() || meta.len() > 32_000_000 {
         return Err(fail.into());
     }
     Ok(Some(
@@ -199,4 +249,24 @@ pub fn workspace_snapshot(
             .open(aad, std::fs::read(path).map_err(|_| fail)?)?
             .name,
     ))
+}
+
+// 不接收任意 URL、路径、协议或命令行。
+#[tauri::command]
+pub async fn open_loopback(port: u16, tls: bool) -> Result<(), String> {
+    if port == 0 {
+        return Err("无效端口".into());
+    }
+    let url = format!("{}://127.0.0.1:{port}/", if tls { "https" } else { "http" });
+    #[cfg(target_os = "macos")]
+    let opener = "/usr/bin/open";
+    #[cfg(windows)]
+    let opener = "explorer.exe";
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let opener = "xdg-open";
+    tokio::process::Command::new(opener)
+        .arg(url)
+        .spawn()
+        .map_err(|_| "无法打开系统浏览器")?;
+    Ok(())
 }

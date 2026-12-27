@@ -17,6 +17,8 @@ pub struct Profile {
     pub schema: String,
     pub server: String,
     pub tls: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub driver_id: String,
 }
@@ -24,6 +26,13 @@ pub const JDBC: [&str; 7] = [
     "mysql", "postgres", "dm", "kingbase", "gbase8a", "gbase8s", "gbase8c",
 ];
 impl Profile {
+    pub fn writable(&self) -> Result<(), String> {
+        if self.read_only {
+            Err("当前连接已开启只读保护，操作已拦截".into())
+        } else {
+            Ok(())
+        }
+    }
     pub async fn resolved_port(&self) -> Result<u16, String> {
         if let Some(b) = &self.bastion {
             self.validate()?;

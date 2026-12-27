@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useMonitoring } from "../stores/monitoring";
+import { useOps } from "../stores/ops";
+import BackupSchedule from "./backup-schedule.vue";
 import { computed, ref, watch } from "vue";
 import {
   Modal as AModal,
@@ -34,7 +37,10 @@ interface Status {
   total: number;
   rows: number;
 }
-const ws = useWorkspace();
+const ws = useWorkspace(),
+  monitor = useMonitoring(),
+  hub = useOps();
+const planning = ref(false);
 const connection = ref<Connection>(),
   open = ref(false),
   job = ref(""),
@@ -68,6 +74,7 @@ const methods = computed(() => [
     : [{ label: "解密原生导出文件", value: "local" }]),
 ]);
 const jdbc = computed(() => method.value === "jdbc");
+const drill = computed(() => panel.value === "恢复演练");
 const saving = computed(() => panel.value === "备份");
 const selected = computed(
   () => saving.value && jdbc.value && scope.value === "选择表",
@@ -96,6 +103,10 @@ const next = computed<Action>(() =>
 );
 const valid = computed(
   () =>
+    (!drill.value ||
+      (!!connection.value &&
+        ["local", "dev"].includes(connection.value.profile.env) &&
+        connection.value.profile.database.startsWith("opshub_drill_"))) &&
     Array.from(pass.value).length >= 8 &&
     pass.value.length <= 256 &&
     (!saving.value || pass.value === again.value) &&
@@ -166,6 +177,7 @@ async function run(action: Action) {
     const data = await api<Report>("database_backup", {
       request: {
         action,
+        drill: drill.value,
         job: id,
         id: c.id,
         mode: mode.value,
@@ -184,12 +196,20 @@ async function run(action: Action) {
     } else if (action === "preview" || action === "inspect")
       preview.value = data;
     else {
+      if (drill.value && action === "restore")
+        monitor.notice(
+          hub.owner(c.id),
+          { id: c.id, env: c.profile.env },
+          "恢复演练通过",
+        );
       reset();
       success.value =
         {
           backup: "备份已保存",
           native: "原生导出已加密保存",
-          restore: "恢复完成",
+          restore: drill.value
+            ? "演练完成 · 已核对逐表行数，结果保留在演练库"
+            : "恢复完成",
           extract: "已保存明文文件",
         }[action] +
         " · " +
@@ -221,8 +241,8 @@ async function run(action: Action) {
   <AModal
     :open="open"
     title="备份与恢复"
-    :closable="!job"
-    :keyboard="!job"
+    :closable="!job && !planning"
+    :keyboard="!job && !planning"
     :mask-closable="false"
     destroy-on-close
     @cancel="close"
@@ -241,138 +261,158 @@ async function run(action: Action) {
       <ASegmented
         v-model:value="panel"
         block
-        :disabled="!!job"
-        :options="['备份', '恢复']"
+        :disabled="!!job || planning"
+        :options="['备份', '恢复', '恢复演练', '定时计划']"
       />
-      <label
-        >{{ saving ? "备份方式" : "文件类型"
-        }}<ASelect v-model:value="method" :disabled="!!job" :options="methods"
-      /></label>
-      <template v-if="saving && jdbc">
-        <div class="pair">
-          <label
-            >备份范围<ASegmented
-              v-model:value="scope"
-              block
-              :disabled="!!job"
-              :options="['全部普通表', '选择表']"
-              @change="changeScope"
-          /></label>
-          <label
-            >备份内容<ASelect
-              v-model:value="mode"
-              :disabled="!!job"
-              :options="
-                Object.entries(modes).map(([value, label]) => ({
-                  value,
-                  label,
-                }))
-              "
-          /></label>
-        </div>
-        <ASelect
-          v-if="selected"
-          v-model:value="chosen"
-          mode="multiple"
-          :disabled="!!job"
-          :max-tag-count="3"
-          placeholder="搜索表名，可多选"
-          :options="tables.map((value) => ({ value, label: value }))"
-        />
-        <small
-          >生成加密的 .opsbak
-          文件。仅覆盖普通表，选表时请包含外键依赖。视图、函数、账号和权限不在范围内。</small
+      <BackupSchedule
+        v-if="panel === '定时计划'"
+        :key="connection.id"
+        :id="connection.id"
+        @restore="panel = '恢复'"
+        @busy="planning = $event"
+      />
+      <template v-else>
+        <small v-if="drill"
+          >请从本地或测试环境中单独创建的 opshub_drill_ 前缀空库打开。使用 JDBC
+          结构和数据备份，预览并确认后真实写入，核对行数并保留结果。请核实指向隔离实例。</small
         >
-      </template>
-      <small v-else-if="jdbc"
-        >请在目标连接中选择 .opsbak
-        文件。含结构的备份需要空库，仅数据备份需要结构一致的空表。MySQL
-        中断后可能保留已建对象。</small
-      >
-      <small v-else-if="saving"
-        >使用{{
-          method === "remote"
-            ? "已验证 SSH 主机上的工具和远端已有数据库凭据"
-            : "本机已有的工具"
-        }}运行
-        {{
-          connection.profile.kind === "mysql" ? "mysqldump" : "pg_dump"
-        }}，整库导出为 .opsnative。该格式仅支持解密后用官方工具恢复。</small
-      >
-      <small v-else
-        >选择 .opsnative 文件，核验后可另存为明文 SQL
-        或自定义归档。此操作不会写入数据库。</small
-      >
-      <div :class="{ pair: saving }">
-        <label
-          >备份口令<AInputPassword
-            v-model:value="pass"
+        <label v-else
+          >{{ saving ? "备份方式" : "文件类型"
+          }}<ASelect
+            v-model:value="method"
             :disabled="!!job"
-            autocomplete="new-password"
-            placeholder="至少 8 个字符"
-            :maxlength="256"
+            :options="methods"
         /></label>
-        <label v-if="saving"
-          >确认口令<AInputPassword
-            v-model:value="again"
-            :disabled="!!job"
-            autocomplete="new-password"
-            placeholder="再输入一次"
-            :maxlength="256"
-        /></label>
-      </div>
-      <small v-if="saving" :class="{ warn: again && pass !== again }">{{
-        again && pass !== again
-          ? "两次输入的口令不一致"
-          : "请单独保管备份口令，遗失后无法找回。"
-      }}</small>
-      <template v-if="preview">
-        <div class="review">
-          <strong
-            ><ShieldCheck :size="16" /> 已校验 · {{ summary(preview) }}</strong
-          >
-          <small
-            >{{ new Date(preview.created!).toLocaleString() }} · 预览 5
-            分钟内有效</small
-          >
-          <div v-if="preview.tables" class="names">
-            {{ preview.tables.map(mask).join("、") }}
+        <template v-if="saving && jdbc">
+          <div class="pair">
+            <label
+              >备份范围<ASegmented
+                v-model:value="scope"
+                block
+                :disabled="!!job"
+                :options="['全部普通表', '选择表']"
+                @change="changeScope"
+            /></label>
+            <label
+              >备份内容<ASelect
+                v-model:value="mode"
+                :disabled="!!job"
+                :options="
+                  Object.entries(modes).map(([value, label]) => ({
+                    value,
+                    label,
+                  }))
+                "
+            /></label>
           </div>
-        </div>
-        <label v-if="jdbc"
-          >目标数据库密码<AInputPassword
-            v-model:value="password"
+          <ASelect
+            v-if="selected"
+            v-model:value="chosen"
+            mode="multiple"
             :disabled="!!job"
-            autocomplete="off"
-            placeholder="重新验证后将再次确认目标"
-        /></label>
+            :max-tag-count="3"
+            placeholder="搜索表名，可多选"
+            :options="tables.map((value) => ({ value, label: value }))"
+          />
+          <small
+            >生成加密的 .opsbak
+            文件。仅覆盖普通表，选表时请包含外键依赖。视图、函数、账号和权限不在范围内。</small
+          >
+        </template>
+        <small v-else-if="jdbc"
+          >请在目标连接中选择 .opsbak
+          文件。含结构的备份需要空库，仅数据备份需要结构一致的空表。MySQL
+          中断后可能保留已建对象。</small
+        >
+        <small v-else-if="saving"
+          >使用{{
+            method === "remote"
+              ? "已验证 SSH 主机上的工具和远端已有数据库凭据"
+              : "本机已有的工具"
+          }}运行
+          {{
+            connection.profile.kind === "mysql" ? "mysqldump" : "pg_dump"
+          }}，整库导出为 .opsnative。该格式仅支持解密后用官方工具恢复。</small
+        >
+        <small v-else
+          >选择 .opsnative 文件，核验后可另存为明文 SQL
+          或自定义归档。此操作不会写入数据库。</small
+        >
+        <div :class="{ pair: saving }">
+          <label
+            >备份口令<AInputPassword
+              v-model:value="pass"
+              :disabled="!!job"
+              autocomplete="new-password"
+              placeholder="至少 8 个字符"
+              :maxlength="256"
+          /></label>
+          <label v-if="saving"
+            >确认口令<AInputPassword
+              v-model:value="again"
+              :disabled="!!job"
+              autocomplete="new-password"
+              placeholder="再输入一次"
+              :maxlength="256"
+          /></label>
+        </div>
+        <small v-if="saving" :class="{ warn: again && pass !== again }">{{
+          again && pass !== again
+            ? "两次输入的口令不一致"
+            : "请单独保管备份口令，遗失后无法找回。"
+        }}</small>
+        <template v-if="preview">
+          <div class="review">
+            <strong
+              ><ShieldCheck :size="16" /> 已校验 ·
+              {{ summary(preview) }}</strong
+            >
+            <small
+              >{{ new Date(preview.created!).toLocaleString() }} · 预览 5
+              分钟内有效</small
+            >
+            <div v-if="preview.tables" class="names">
+              {{ preview.tables.map(mask).join("、") }}
+            </div>
+          </div>
+          <label v-if="jdbc"
+            >目标数据库密码<AInputPassword
+              v-model:value="password"
+              :disabled="!!job"
+              autocomplete="off"
+              placeholder="重新验证后将再次确认目标"
+          /></label>
+        </template>
+        <div v-if="job" role="status">
+          <ASpin size="small" />
+          {{
+            progress
+              ? progress.phase +
+                " · " +
+                progress.done +
+                " / " +
+                progress.total +
+                " 张表 · " +
+                progress.rows.toLocaleString() +
+                " 行"
+              : "正在处理…"
+          }}
+          <AProgress
+            v-if="progress"
+            :percent="(100 * progress.done) / Math.max(1, progress.total)"
+            :show-info="false"
+            status="active"
+          />
+        </div>
+        <AAlert v-if="error" show-icon type="warning" :message="error" />
+        <AAlert v-if="success" show-icon type="success" :message="success" />
       </template>
-      <div v-if="job" role="status">
-        <ASpin size="small" />
-        {{
-          progress
-            ? progress.phase +
-              " · " +
-              progress.done +
-              " / " +
-              progress.total +
-              " 张表 · " +
-              progress.rows.toLocaleString() +
-              " 行"
-            : "正在处理…"
-        }}
-        <AProgress
-          v-if="progress"
-          :percent="(100 * progress.done) / Math.max(1, progress.total)"
-          :show-info="false"
-          status="active"
-        />
-      </div>
-      <AAlert v-if="error" show-icon type="warning" :message="error" />
-      <AAlert v-if="success" show-icon type="success" :message="success" />
     </section>
     <template #footer>
-      <AButton v-if="job" @click="cancel">取消任务</AButton>
+      <AButton v-if="panel === '定时计划'" :disabled="planning" @click="close"
+        >关闭</AButton
+      >
+      <AButton v-else-if="job" @click="cancel">取消任务</AButton>
       <template v-else>
         <AButton @click="close">关闭</AButton>
         <AButton v-if="selected && !tables.length" @click="run('list')"

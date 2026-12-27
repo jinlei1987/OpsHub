@@ -1,8 +1,9 @@
 // 只在 SQL 代码区定位分号和参数。保留位置，不在字符串、标识符和注释内分割。
-export function codeOnly(text: string) {
+export function codeOnly(text: string, keepNames = false) {
   return text.replace(
     /'(?:''|\\[\s\S]|[^'\\])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|--[^\n]*|\/\*[\s\S]*?\*\/|(\$\w*\$)[\s\S]*?\1/g,
-    (m) => " ".repeat(m.length),
+    (m) =>
+      keepNames && /^["\x60][\w$]+["\x60]$/.test(m) ? m : " ".repeat(m.length),
   );
 }
 export function atCursor(text: string, offset: number) {

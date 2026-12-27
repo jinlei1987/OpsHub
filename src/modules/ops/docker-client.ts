@@ -6,6 +6,7 @@ export interface Container {
   id: string;
   name: string;
   image: string;
+  reference?: string | null;
   state: string;
   status: string;
   compose: string;

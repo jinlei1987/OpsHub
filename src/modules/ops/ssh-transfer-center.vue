@@ -65,7 +65,8 @@ function confirm(j: Transfer, action: "retry" | "cancel" | "forget") {
   <section class="transfer-center">
     <header class="op-line">
       <strong>{{ mask(target) }}</strong><span class="spacer" /><small
-        >最多同时传输 2 项 · 本次运行内可重试</small
+        >最多同时传输 2 项</small
+      ><button @click="queue.recover(host, session)">恢复中断任务</button
       ><button
         :disabled="!finished.length"
         @click="finished.forEach((j) => queue.control(j, 'forget'))"

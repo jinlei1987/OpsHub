@@ -3,6 +3,7 @@
 use super::*;
 mod comparison;
 mod model;
+mod scale;
 #[cfg(test)]
 mod tests;
 
@@ -303,6 +304,9 @@ pub(in crate::ops::containers) async fn run(
     let old = inspect_container(e, id).await?;
     if action == "composeTarget" {
         return target(&old);
+    }
+    if matches!(action, "composeScale" | "composeScalePreview") {
+        return scale::run(e, o, &old, action == "composeScale").await;
     }
     if action == "composeCompare" {
         return comparison::compare(e, o, &old).await;

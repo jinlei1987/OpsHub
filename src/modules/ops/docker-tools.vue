@@ -1,8 +1,13 @@
 <script setup lang="ts">
+import { Channel } from "@tauri-apps/api/core";
+import { api } from "../../api/client";
+import { safeDraft } from "../../api/privacy";
+import DockerNetworks from "./docker-networks.vue";
 import ComposeProject from "./compose-project.vue";
 import ComposeSources from "./compose-sources.vue";
-import { computed, onMounted, ref, reactive } from "vue";
+import { watch, computed, onMounted, ref, reactive } from "vue";
 import {
+  Modal as AModal,
   Input as AInput,
   Textarea as ATextarea,
   Select as ASelect,
@@ -57,6 +62,102 @@ const cfg = reactive({
   env: "",
   restart: "no",
 });
+const buildTag = ref(""),
+  directory = ref(""),
+  params = ref(""),
+  buildLog = ref(""),
+  archiveDest = ref("");
+async function build() {
+  if (busy.value || !safeDraft(params.value)) return;
+  const options = {
+    directory: directory.value,
+    image: buildTag.value,
+    text: params.value,
+  };
+  if (
+    !(await preview(
+      "构建镜像",
+      [
+        target.value,
+        options.image,
+        options.directory || "下一步选择本地目录",
+        options.text,
+        "只选择可信上下文，将执行 Dockerfile，可能覆盖同名标签。",
+      ].join("\n"),
+    ))
+  )
+    return;
+  const progress = new Channel<number[]>(),
+    decoder = new TextDecoder();
+  buildLog.value = "";
+  let log = "";
+  progress.onmessage = (data) => {
+    log = (log + decoder.decode(new Uint8Array(data), { stream: true })).slice(
+      -48000,
+    );
+    buildLog.value = scrub(log.slice(0, log.lastIndexOf("\n") + 1));
+  };
+  busy.value = true;
+  emit("busy", true);
+  try {
+    const res = await api<{ cancelled?: boolean }>("docker_request", {
+      id: props.asset.id,
+      container: "",
+      action: "buildImage",
+      options,
+      progress,
+    });
+    if (!res.cancelled) {
+      message.success("构建完成");
+      buildLog.value = scrub(log);
+    }
+  } catch (e) {
+    message.error(scrub(String(e)));
+  } finally {
+    busy.value = false;
+    emit("busy", false);
+    load();
+  }
+}
+const templateKey = [
+  "container-templates",
+  props.asset.project,
+  props.asset.env,
+  props.asset.id,
+].join(":");
+type Preset = Omit<typeof cfg, "env">;
+const templates = ref<Preset[]>([]);
+try {
+  templates.value = JSON.parse(localStorage.getItem(templateKey) || "[]");
+} catch {
+  message.warning("模板无法读取");
+}
+async function usePreset(item: Preset) {
+  if (
+    (cfg.name || cfg.image || cfg.env || cfg.ports || cfg.mounts) &&
+    !(await preview("替换未提交的表单内容", item.name + " · 当前草稿将被清空"))
+  )
+    return;
+  Object.assign(cfg, {
+    name: item.name,
+    image: item.image,
+    ports: item.ports,
+    mounts: item.mounts,
+    restart: item.restart,
+    env: "",
+  });
+}
+function saveTemplate() {
+  const { name, image, ports, mounts, restart } = cfg;
+  const item = { name, image, ports, mounts, restart };
+  if (!name || !image || !safeDraft(JSON.stringify(item)))
+    return message.warning("请填写名称和镜像，模板不可包含敏感参数");
+  if (templates.value.some((v) => v.name === name))
+    return message.warning("模板名称已存在");
+  const next = [...templates.value, item];
+  localStorage.setItem(templateKey, JSON.stringify(next));
+  templates.value = next;
+}
 const headings = {
   images: ["仓库", "标签", "大小", "创建时间", "镜像 ID"],
   projects: ["项目", "状态", "主机配置路径"],
@@ -88,6 +189,39 @@ const target = computed(() =>
   ),
 );
 const source = ref("");
+type ServicePlan = {
+  name: string;
+  image?: string;
+  deps: string[];
+  ports: string[];
+  mounts: number;
+  allowed: boolean;
+};
+const plan = ref<ServicePlan[]>([]),
+  version = ref(""),
+  chosen = ref<string[]>([]);
+function discardPlan() {
+  plan.value = [];
+  version.value = "";
+  chosen.value = [];
+}
+watch([name, text, () => props.asset.id], discardPlan, { flush: "sync" });
+function submitPlan() {
+  const services = [...chosen.value];
+  const detail = plan.value
+    .filter((s) => services.includes(s.name))
+    .map((s) => s.name + " · " + s.image)
+    .join("\n");
+  void run(
+    "deploy",
+    { name: name.value, text: text.value, revision: version.value, services },
+    "部署 Compose",
+    name.value +
+      "\n" +
+      detail +
+      "\n仅部署勾选服务，可能替换容器并访问主机文件。不启动依赖，不清理其他服务和卷。",
+  );
+}
 const overview = ref("");
 function filename(row: string[]) {
   return (path.value === "/" ? "" : path.value) + "/" + row[1];
@@ -96,6 +230,62 @@ function tag(row: string[]) {
   return row[0] === "<none>" || row[1] === "<none>"
     ? row[4]
     : row[0] + ":" + row[1];
+}
+const layers = ref<string[][]>(),
+  transferRow = ref<string[]>(),
+  dest = ref("");
+const destinations = computed(() =>
+  hub.assets.filter(
+    (a) =>
+      a.kind === "docker" &&
+      a.project === props.asset.project &&
+      a.env === props.asset.env &&
+      a.via !== props.asset.via,
+  ),
+);
+async function imageTool(r: string[], send = false) {
+  if (busy.value) return;
+  const dst = destinations.value.find((a) => a.id === dest.value);
+  if (send && !dst) return;
+  busy.value = true;
+  emit("busy", true);
+  try {
+    if (send && dst) {
+      if (
+        !(await preview(
+          "传输镜像",
+          target.value +
+            " → " +
+            hub.describe(dst) +
+            " · " +
+            dst.name +
+            "\n" +
+            tag(r) +
+            " · " +
+            r[4] +
+            "\n经本机流式中转，最大 16 GiB。目标可能保留未打标签的镜像。",
+        ))
+      )
+        return;
+      const result = await request(props.asset.id, "relayImage", "", {
+        image: tag(r),
+        revision: r[4],
+        service: dst.id,
+      });
+      if (!result.cancelled) {
+        transferRow.value = undefined;
+        message.success("传输完成，已核对镜像 ID");
+      }
+    } else
+      layers.value =
+        (await request(props.asset.id, "layers", "", { revision: r[4] }))
+          .rows || [];
+  } catch (e) {
+    message.error(scrub(String(e)));
+  } finally {
+    busy.value = false;
+    emit("busy", false);
+  }
 }
 function up() {
   return path.value.slice(0, path.value.lastIndexOf("/")) || "/";
@@ -126,7 +316,18 @@ async function run(
       ))
     )
       return;
-    const r = await request(props.asset.id, action, id, options);
+    const r = await request<
+      import("./docker-client").Reply & { services?: ServicePlan[] }
+    >(props.asset.id, action, id, options);
+    if (action === "deployPlan" && !r.cancelled) {
+      if (!r.services?.length || !r.revision) throw Error("未能读取服务");
+      if (options.name !== name.value || options.text !== text.value) return;
+      plan.value = r.services;
+      version.value = r.revision;
+      chosen.value = [];
+      return;
+    }
+    if (action === "deploy" && !r.cancelled) discardPlan();
     if (r.cancelled) return;
     if (action === props.page && !creating.value) {
       list.value = r.rows || [];
@@ -176,9 +377,16 @@ async function run(
         selected = r.created;
         update = true;
       } else
-        refresh = ["pull", "removeImage", "load", "upload", "deploy"].includes(
-          action,
-        );
+        refresh = [
+          "pull",
+          "removeImage",
+          "load",
+          "upload",
+          "deploy",
+          "volumeImport",
+          "volumeBackup",
+          "volumeRestore",
+        ].includes(action);
     }
   } catch (e) {
     error.value = scrub(String(e));
@@ -192,6 +400,16 @@ async function run(
 function load() {
   if (!creating.value)
     void run(props.page, files.value ? { path: path.value } : {});
+}
+function copyVolume(name: string) {
+  const restore = name.startsWith("opshub-backup-");
+  void run(
+    restore ? "volumeRestore" : "volumeBackup",
+    { name },
+    restore ? "恢复到新卷" : "备份卷",
+    name +
+      "\n使用本引擎可信 busybox:1.36 镜像。只读复制到同引擎新卷，校验内容，不覆盖已有卷。需要足够空间，不能替代异机备份。",
+  );
 }
 function changeGroup(action: string, label: string) {
   const ids = members.value.map((c) => c.id);
@@ -226,6 +444,40 @@ function create() {
 onMounted(load);
 </script>
 <template>
+  <AModal
+    :open="!!layers"
+    title="镜像分层 · 从新到旧"
+    :footer="null"
+    @cancel="layers = undefined"
+    ><div class="layers">
+      <p v-for="(l, i) in layers" :key="i">
+        <b>{{ i + 1 }} · {{ l[1] }}</b
+        >　{{ l[2] }}　{{ l[0]?.replace("sha256:", "").slice(0, 12) }}
+      </p>
+    </div></AModal
+  >
+  <AModal
+    :open="!!transferRow"
+    title="传输到其他引擎"
+    :confirm-loading="busy"
+    :ok-button-props="{ disabled: !dest }"
+    ok-text="预览传输"
+    cancel-text="取消"
+    @cancel="!busy && (transferRow = undefined)"
+    @ok="transferRow && imageTool(transferRow, true)"
+    ><p>{{ transferRow && tag(transferRow) }} · 同项目同环境</p>
+    <ASelect
+      class="engine-choice"
+      v-model:value="dest"
+      :options="
+        destinations.map((a) => ({
+          value: a.id,
+          label: mask(a.name + ' · ' + hub.describe(a)),
+        }))
+      "
+    />
+    <p v-if="!destinations.length">请先添加另一台 Docker 引擎。</p></AModal
+  >
   <ComposeProject
     v-if="overview"
     :asset-id="asset.id"
@@ -261,7 +513,27 @@ onMounted(load);
       <Loader2 class="op-loader" />正在处理，请稍候…
     </div>
     <fieldset :disabled="busy">
+      <DockerNetworks
+        v-if="page === 'networks'"
+        :key="asset.id"
+        :asset-id="asset.id"
+        :target="target"
+        :rows="rows"
+        :list="list"
+        @reload="load"
+      />
       <div v-if="creating" class="dk-config">
+        <div v-if="page === 'create'" class="op-line">
+          <button @click="saveTemplate">保存为模板</button
+          ><small>不保存环境变量</small
+          ><button
+            v-for="item in templates"
+            :key="item.name"
+            @click="usePreset(item)"
+          >
+            {{ mask(item.name) }}
+          </button>
+        </div>
         <p class="ops-note">
           {{ mask(target) }} ·
           仅使用目标引擎已有镜像。端口发布至所有网卡，挂载可访问主机数据。
@@ -322,6 +594,52 @@ onMounted(load);
         </div>
       </div>
       <template v-else>
+        <details v-if="page === 'images'">
+          <summary>Dockerfile 构建</summary>
+          <div class="op-line">
+            <a-input v-model:value="buildTag" placeholder="镜像:标签" /><a-input
+              v-if="asset.via"
+              v-model:value="directory"
+              placeholder="远端 Dockerfile 绝对目录"
+            /><button
+              :disabled="
+                busy ||
+                !buildTag ||
+                (!!asset.via && !directory) ||
+                !safeDraft(params)
+              "
+              @click="build"
+            >
+              {{ asset.via ? "构建" : "选择目录并构建" }}
+            </button>
+          </div>
+          <a-textarea
+            v-model:value="params"
+            placeholder="非敏感构建参数，每行 NAME=value，禁止传密码"
+          />
+          <pre style="overflow: auto; max-height: 25vh">{{ buildLog }}</pre>
+        </details>
+        <div class="op-line" v-if="page === 'volumes'">
+          <button
+            :disabled="busy"
+            @click="
+              run(
+                'volumeImport',
+                {},
+                '从本机 TAR 恢复到新卷',
+                '仅导入可信普通 TAR，最多 8 GiB，需预装 busybox:1.36',
+              )
+            "
+          >
+            从 TAR 恢复
+          </button>
+          <select v-if="destinations.length" v-model="archiveDest">
+            <option value="">选择接收卷的引擎</option>
+            <option v-for="a in destinations" :value="a.id" :key="a.id">
+              {{ mask(a.name) }}
+            </option>
+          </select>
+        </div>
         <div v-if="page === 'images'" class="op-line">
           <input
             class="op-text"
@@ -458,6 +776,14 @@ onMounted(load);
                   <td>
                     <div class="op-line">
                       <template v-if="page === 'images'"
+                        ><button @click="imageTool(r)">分层</button
+                        ><button
+                          @click="
+                            transferRow = r;
+                            dest = destinations[0]?.id || '';
+                          "
+                        >
+                          跨机传输</button
                         ><button
                           @click="
                             run('save', { image: tag(r) }, '导出镜像', tag(r))
@@ -519,6 +845,49 @@ onMounted(load);
                         "
                       >
                         关联容器
+                      </button>
+                      <template v-if="page === 'volumes'"
+                        ><button
+                          :disabled="busy"
+                          @click="
+                            run(
+                              'volumeExport',
+                              { name: r[0] },
+                              '导出离线卷',
+                              r[0] + ' · 明文 TAR，最多 8 GiB',
+                            )
+                          "
+                        >
+                          下载
+                        </button>
+                        <button
+                          v-if="archiveDest"
+                          :disabled="busy"
+                          @click="
+                            run(
+                              'volumeSend',
+                              { name: r[0], service: archiveDest },
+                              '传输到新卷',
+                              r[0] +
+                                ' → ' +
+                                destinations.find((a) => a.id === archiveDest)
+                                  ?.name,
+                            )
+                          "
+                        >
+                          传输
+                        </button></template
+                      >
+                      <button
+                        v-if="page === 'volumes'"
+                        :disabled="busy"
+                        @click="copyVolume(r[0])"
+                      >
+                        {{
+                          r[0].startsWith("opshub-backup-")
+                            ? "恢复到新卷"
+                            : "备份卷"
+                        }}
                       </button>
                     </div>
                   </td></template
@@ -624,16 +993,32 @@ onMounted(load);
             <button
               class="play"
               :disabled="!name || !text"
-              @click="
-                run(
-                  'deploy',
-                  { name, text },
-                  '部署 Compose',
-                  name +
-                    ' · 将校验并部署当前配置。可能替换服务，配置可访问主机。',
-                )
-              "
+              @click="run('deployPlan', { name, text })"
             >
+              解析服务
+            </button>
+          </div>
+          <div v-if="plan.length" class="deploy-services">
+            <p>
+              仅勾选需要部署的服务，依赖需自行选择。含构建或特殊权限的服务不可选。
+            </p>
+            <label v-for="s in plan" :key="s.name" class="op-line">
+              <input
+                type="checkbox"
+                :value="s.name"
+                v-model="chosen"
+                :disabled="
+                  !s.allowed ||
+                  (!chosen.includes(s.name) && chosen.length >= 32)
+                "
+              />
+              <b>{{ scrub(s.name) }}</b> {{ scrub(s.image || "无可用镜像") }}
+              <small
+                >{{ s.ports.join(" · ") }} · 挂载 {{ s.mounts }} · 依赖
+                {{ scrub(s.deps.join("、") || "无") }}</small
+              >
+            </label>
+            <button class="play" @click="submitPlan" :disabled="!chosen.length">
               预览部署
             </button>
           </div>
@@ -643,6 +1028,23 @@ onMounted(load);
   </section>
 </template>
 <style scoped>
+.layers {
+  max-height: 55vh;
+  overflow: auto;
+}
+.engine-choice {
+  width: 100%;
+}
+
+.deploy-services label {
+  padding: var(--gap);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.deploy-services small {
+  color: var(--secondary);
+  margin-left: auto;
+}
 .dk-tools {
   display: flex;
   flex-direction: column;

@@ -12,6 +12,7 @@
   --op-badge: 36px;
   --rail-width: 60px;
   --rail-button: 38px;
+  --manager-width: 640px;
   --model-grid: 520px;
   --model-actions: 116px;
 }
@@ -75,6 +76,7 @@
   gap: var(--lg);
   padding-block: var(--gap) var(--lg);
 }
+.ops-form .password-field,
 .ops-form label:not(.ant-checkbox-wrapper) {
   display: flex;
   flex-direction: column;

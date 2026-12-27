@@ -14,6 +14,7 @@ export function releaseModels(keys: string[]) {
 }
 </script>
 <script setup lang="ts">
+import { sourcesOf, joinHints } from "../api/join-hints";
 import { codeOnly, atCursor } from "../api/sql";
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import * as monaco from "monaco-editor/esm/vs/editor/editor.api.js";
@@ -177,9 +178,18 @@ onMounted(() => {
   );
   providers.push(
     monaco.languages.registerCompletionItemProvider("sql", {
-      triggerCharacters: ["."],
-      async provideCompletionItems(model, pos) {
+      triggerCharacters: [".", " "],
+      async provideCompletionItems(model, pos, context) {
         if (!ws.tab || model !== editor.getModel()) return { suggestions: [] };
+        const joinTrigger = context.triggerCharacter === " ";
+        if (
+          joinTrigger &&
+          !/\bon\s$/i.test(
+            model.getLineContent(pos.lineNumber).slice(0, pos.column - 1),
+          )
+        )
+          return { suggestions: [] };
+        const version = model.getVersionId();
         const w = model.getWordUntilPosition(pos);
         const range = new monaco.Range(
           pos.lineNumber,
@@ -193,18 +203,56 @@ onMounted(() => {
           .getLineContent(pos.lineNumber)
           .slice(0, w.startColumn - 1)
           .match(/([\w$]+)\.$/)?.[1];
+        const sql = atCursor(model.getValue(), model.getOffsetAt(pos));
+        const tables = sourcesOf(codeOnly(sql, true));
+        if (
+          catalog?.paging &&
+          !alias &&
+          tables.length >= 2 &&
+          /\bjoin\b[^;]*\bon\s+[\w$]*$/i.test(
+            codeOnly(model.getValue().slice(0, model.getOffsetAt(pos))),
+          )
+        ) {
+          try {
+            const data = await api<{ rows: string[][]; more?: boolean }>(
+              "execute",
+              {
+                id,
+                action: "relations",
+                text: "",
+                requestId: crypto.randomUUID(),
+              },
+            );
+            if (
+              ws.tab?.id !== id ||
+              editor.getModel() !== model ||
+              model.getVersionId() !== version ||
+              data.more
+            )
+              return { suggestions: [] };
+            const suggestions = joinHints(
+              tables,
+              data.rows,
+              ws.current.profile.schema ||
+                catalog.schema ||
+                ws.current.profile.database,
+              ws.current.profile.kind,
+            ).map((label) => ({
+              label,
+              insertText: label,
+              range,
+              detail: "外键关联",
+              kind: monaco.languages.CompletionItemKind.Reference,
+            }));
+            if (suggestions.length) return { suggestions };
+          } catch {
+            /* 无元数据权限时保留关键字补全 */
+          }
+        }
+        if (joinTrigger) return { suggestions: [] };
         if (alias && catalog?.paging) {
-          const current = atCursor(model.getValue(), model.getOffsetAt(pos));
-          const from = Array.from(
-            current.matchAll(
-              /\b(?:from|join)\s+([`"\w$.]+)(?:\s+(?:as\s+)?([\w$]+))?/gi,
-            ),
-          );
-          const code = codeOnly(current);
-          const sources = from.filter(
-            (m) =>
-              code.slice(m.index, m.index! + 4).trim() &&
-              m[2]?.toLowerCase() === alias.toLowerCase(),
+          const sources = tables.filter(
+            (m) => m[2]?.toLowerCase() === alias.toLowerCase(),
           );
           if (sources.length > 1) return { suggestions: [] };
           const name = sources[0]?.[1].replace(/[`"]/g, "") || alias;
@@ -236,6 +284,7 @@ onMounted(() => {
           }
         }
         const words = [
+          ...tables.map((t) => t[2]).filter(Boolean),
           "SELECT",
           "FROM",
           "WHERE",

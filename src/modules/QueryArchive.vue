@@ -24,7 +24,9 @@ async function archive(save: boolean) {
       .filter((t) => t.view === "query" && hub.owner(t.id) === project)
       .map((t) => ({ id: t.id, name: t.name, text: t.text }));
     const logs = include.value
-      ? ws.history.filter((h) => hub.owner(h.id) === project)
+      ? ws.history.filter(
+          (h) => h.project === project && hub.owner(h.id) === project,
+        )
       : [];
     if (
       save &&
@@ -51,10 +53,7 @@ async function archive(save: boolean) {
       hub.owner(id) === project && !!ws.rememberScope(id);
     const valid = input.drafts.filter((d) => exists(d.id));
     valid.forEach((d) => ws.create(d.id, d.name, d.text));
-    ws.history = [
-      ...input.logs.filter((h) => exists(h.id)),
-      ...ws.history,
-    ].slice(0, 50);
+    ws.mergeHistory([...input.logs.filter((h) => exists(h.id)), ...ws.history]);
     message.info(
       "恢复 " +
         valid.length +

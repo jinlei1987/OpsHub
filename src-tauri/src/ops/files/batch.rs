@@ -115,13 +115,14 @@ pub(super) async fn run(s: &SftpSession, req: &Request, dir: &str) -> Result<Val
 pub(super) async fn confirm(live: &Live, req: &Request) -> Result<()> {
     let (title, dest) = match req.action.as_str() {
         "trash" => ("移入回收站", BIN),
+        "save" => ("保存远端文件", "备份当前版本后写入"),
         "restoreVersion" => ("恢复文件版本", "备份当前版本后写入"),
         "restore" => ("还原到原目录", "不覆盖同名文件"),
         "batchMove" => ("批量移动", req.destination.as_str()),
         "extract" => ("解压到新目录", req.destination.as_str()),
         _ => return Ok(()),
     };
-    let names = if matches!(req.action.as_str(), "extract" | "restoreVersion") {
+    let names = if matches!(req.action.as_str(), "extract" | "restoreVersion" | "save") {
         std::slice::from_ref(&req.name)
     } else {
         req.names.as_slice()
@@ -141,7 +142,9 @@ pub(super) async fn confirm(live: &Live, req: &Request) -> Result<()> {
         return Err(BAD.into());
     }
     let a = &live.asset;
-    let overwrite = if req.action == "restoreVersion" {
+    let overwrite = if req.action == "save" {
+        "保留原文件备份"
+    } else if req.action == "restoreVersion" {
         "已核对差异，保留当前内容的备份"
     } else if req.overwrite {
         "同名文件先移入目标回收站再替换"

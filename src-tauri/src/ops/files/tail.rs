@@ -3,6 +3,59 @@ use tokio::io::AsyncSeekExt;
 fn digest(bytes: &[u8]) -> String {
     format!("{:?}", ring::digest::digest(&ring::digest::SHA256, bytes))
 }
+// 固定窗口按字节定位，搜索每轮最多读 4 MiB，保留命中两侧文本。
+pub(super) async fn segment(s: &SftpSession, path: &str, r: &Request) -> Result<Value> {
+    const PAGE: u64 = 65536;
+    let mut file = s.open(path).await.map_err(|_| FAILED)?;
+    let meta = file.metadata().await.map_err(|_| FAILED)?;
+    let size = meta.size.ok_or(FAILED)?;
+    let version = format!("{}-{:?}", size, meta.mtime);
+    if !r.version.is_empty() && r.version != version {
+        return Err("文件已轮转或修改，请重新打开".into());
+    }
+    if r.text.len() > 512 || r.text.contains('\0') {
+        return Err("关键词过长或无效".into());
+    }
+    let mut start = r.offset.min(size);
+    let mut found = None;
+    if !r.text.is_empty() {
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|_| FAILED)?;
+        let mut buf = vec![];
+        (&mut file)
+            .take(4 * LIMIT + r.text.len() as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|_| FAILED)?;
+        if buf.contains(&0) {
+            return Err("不支持二进制文件".into());
+        }
+        if let Some(at) = buf
+            .windows(r.text.len())
+            .position(|v| v == r.text.as_bytes())
+        {
+            found = Some(start + at as u64);
+            start = (start + at as u64).saturating_sub(PAGE / 2)
+        } else {
+            return Ok(json!({"next":(start+4*LIMIT).min(size),"size":size,"version":version}));
+        }
+    }
+    file.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|_| FAILED)?;
+    let mut buf = vec![];
+    file.take(PAGE)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|_| FAILED)?;
+    if buf.contains(&0) {
+        return Err("不支持二进制文件".into());
+    }
+    Ok(
+        json!({"start":start,"size":size,"found":found,"text":String::from_utf8_lossy(&buf),"version":version}),
+    )
+}
 pub(super) async fn read(s: &SftpSession, path: &str, req: &Request) -> Result<Value> {
     // 每次重开，核对上次结束位置前的短片段，兼容截断和同名轮转。不向远端传 shell 命令。
     let mut file = s.open(path).await.map_err(|_| FAILED)?;

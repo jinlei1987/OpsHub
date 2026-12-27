@@ -41,7 +41,7 @@ else
  [ ! -e "$p" ] && [ ! -L "$p" ] || exit 73
  ln "$t" "$p" || exit 73
 fi"#;
-fn revision(bytes: &[u8]) -> String {
+pub(super) fn revision(bytes: &[u8]) -> String {
     format!("{:?}", ring::digest::digest(&ring::digest::SHA256, bytes))
         .trim_start_matches("SHA256:")
         .to_string()

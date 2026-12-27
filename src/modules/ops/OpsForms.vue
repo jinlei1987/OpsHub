@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ProjectSaveResult } from "../../api/project-access";
 import { computed, ref, watch } from "vue";
 import {
   Button as AButton,
@@ -9,6 +10,9 @@ import {
   Select as ASelect,
   Checkbox as ACheckbox,
 } from "ant-design-vue";
+import SshImport from "./ssh-import.vue";
+import ProjectManager from "./project-manager.vue";
+import { useProjectResources } from "../../stores/project-resources";
 import ProjectPicker from "./ProjectPicker.vue";
 import ProjectCreator from "./ProjectCreator.vue";
 import BastionFields from "../BastionFields.vue";
@@ -24,6 +28,8 @@ import { useWorkspace } from "../../stores/workspace";
 import { labels, useOps, blank } from "../../stores/ops";
 const hub = useOps(),
   ws = useWorkspace();
+const { group } = useProjectResources();
+const blocked = computed(() => group.value.filter((r) => r.busy));
 const error = ref(""),
   name = ref(""),
   project = ref(""),
@@ -32,11 +38,19 @@ const error = ref(""),
   forget = ref(false);
 const form = ref(blank("ssh", "", "dev"));
 const mode = ref(hub.dialog);
+const initialProject = ref("");
+function disconnectDatabase(id: string) {
+  const c = ws.saved.find((c) => c.id === id);
+  if (c) {
+    hub.dialog = "";
+    ws.disconnect(c);
+  }
+}
 const title = computed(() =>
   mode.value === "asset"
     ? (form.value.id ? "编辑" : "添加") + labels[form.value.kind]
     : mode.value === "move"
-      ? "移动数据库连接"
+      ? "移动项目资源"
       : "重命名项目",
 );
 const viaBastion = ref(false);
@@ -65,6 +79,7 @@ watch(
       secret.value = "";
       return;
     }
+    initialProject.value = hub.project;
     mode.value = hub.dialog;
     name.value = mode.value === "rename" ? hub.title : "";
     project.value = mode.value === "move" ? "" : hub.project;
@@ -82,6 +97,26 @@ watch(
     error.value = "";
   },
 );
+const jumps = computed(() =>
+  hub.state.assets
+    .filter(
+      (a) =>
+        a.kind === "ssh" &&
+        a.ssh &&
+        (!form.value.id || a.ssh.jump !== form.value.id) &&
+        a.id !== form.value.id &&
+        a.project === hub.projectScope(form.value.project) &&
+        a.env === form.value.env,
+    )
+    .map((a) => ({
+      value: a.id,
+      label:
+        mask(a.name) +
+        (hub.shells.some((s) => s.assetId === a.id)
+          ? " · 在线"
+          : " · 请先连接"),
+    })),
+);
 const testResult = ref("");
 const authMethods = [
   { value: "password", label: "密码" },
@@ -89,11 +124,17 @@ const authMethods = [
   { value: "system", label: "系统 OpenSSH · 交互登录" },
 ];
 function changeAuth(mode: string) {
+  const jump = form.value.ssh?.jump;
+  if (mode === "system" && jump) {
+    error.value = "系统 OpenSSH 不支持此跳板设置，请先明确选择直连";
+    return;
+  }
   form.value.ssh =
     mode === "system"
       ? undefined
       : {
           mode: mode === "key" ? "key" : "password",
+          jump,
           keyPath: "",
           remember: true,
           reconnect: true,
@@ -115,6 +156,7 @@ watch(
       form.value.port,
       form.value.user,
       form.value.ssh?.keyPath,
+      form.value.ssh?.jump,
       form.value.bastion?.targetId,
       form.value.project,
       form.value.env,
@@ -155,6 +197,7 @@ function setBastion(b?: Binding) {
   const f = form.value;
   if (f.bastion?.targetId !== b?.targetId) secret.value = "";
   if (f.kind === "ssh") {
+    if (b && f.ssh) f.ssh.jump = "";
     f.host = b ? "127.0.0.1" : "";
     f.port = b ? 0 : 22;
   } else if (!b || !f.bastion || b.service !== f.bastion.service) {
@@ -179,10 +222,21 @@ function updateProvider() {
 const needsProject = computed(
   () => mode.value === "asset" && !form.value.id && form.value.kind !== "model",
 );
-const validProject = computed(() =>
-  mode.value === "move"
-    ? hub.hasProject(project.value)
-    : !needsProject.value || hub.hasProject(form.value.project),
+const invalidJump = computed(
+  () =>
+    mode.value === "asset" &&
+    !!form.value.ssh?.jump &&
+    !jumps.value.some((v) => v.value === form.value.ssh?.jump),
+);
+const validProject = computed(
+  () =>
+    !invalidJump.value &&
+    (mode.value === "move"
+      ? hub.hasProject(project.value) &&
+        hub.projectScope(project.value) !== hub.project &&
+        !!group.value.length &&
+        !blocked.value.length
+      : !needsProject.value || hub.hasProject(form.value.project)),
 );
 function chooseProject(id: string) {
   if (id !== form.value.project) form.value.via = "";
@@ -191,6 +245,10 @@ function chooseProject(id: string) {
 }
 async function submit() {
   if (pending.value || hub.projectPrompt || !validProject.value) return;
+  if (mode.value !== "asset" && initialProject.value !== hub.project) {
+    error.value = "当前项目已更换，请重新打开";
+    return;
+  }
   if (!desktop) {
     error.value = "请在桌面客户端中管理项目与资源";
     return;
@@ -199,7 +257,16 @@ async function submit() {
   error.value = "";
   try {
     if (mode.value === "move") {
-      await hub.link(hub.moving, project.value);
+      const rows = group.value;
+      await api("project_link", {
+        connection: hub.moving,
+        source: hub.project,
+        project: project.value,
+        members: rows.map((r) => r.id),
+      });
+      for (const r of rows)
+        if (r.kind === "database") ws.resetConnection(r.id, true);
+      await ws.inventory();
       hub.overview(hub.projectScope(project.value));
     } else if (mode.value === "asset") {
       const { hasKey, ...asset } = form.value;
@@ -221,7 +288,7 @@ async function submit() {
       if (a) hub.open(a);
       else throw Error("资源已保存，请刷新列表");
     } else {
-      const id = await api<string>("project_save", {
+      const { id } = await api<ProjectSaveResult>("project_save", {
         id: hub.project,
         name: name.value.trim(),
       });
@@ -244,7 +311,7 @@ async function submit() {
     :keyboard="!hub.projectPrompt"
     :ok-button-props="{ disabled: !validProject || !!hub.projectPrompt }"
     :confirm-loading="pending"
-    ok-text="保存"
+    :ok-text="mode === 'move' ? '确认移动' : '保存'"
     :closable="!pending"
     :mask-closable="false"
     :cancel-button-props="{ disabled: pending }"
@@ -302,7 +369,13 @@ async function submit() {
           :model-value="form.bastion"
           @update:model-value="setBastion"
         />
-        <template v-if="form.kind === 'ssh'">
+        <template v-if="form.kind === 'ssh'"
+          ><SshImport
+            v-if="!form.id"
+            :project="form.project"
+            :env="form.env"
+            @done="hub.dialog = ''"
+          />
           <label v-if="!form.bastion"
             >主机<a-input
               aria-label="SSH 主机地址"
@@ -317,6 +390,19 @@ async function submit() {
               :max="65535"
               :precision="0"
           /></label>
+          <label class="wide" v-if="form.ssh && !form.bastion"
+            >SSH 跳板机 · 最多六级
+            <a-select
+              :value="invalidJump ? undefined : form.ssh.jump || ''"
+              placeholder="跳板机不在当前环境，请重新选择"
+              :options="[{ value: '', label: '直连' }, ...jumps]"
+              @change="
+                (v: any) => {
+                  if (form.ssh) form.ssh.jump = String(v);
+                }
+              "
+            />
+          </label>
           <label :class="{ wide: form.ssh?.mode !== 'key' }"
             >认证方式<a-select
               aria-label="认证方式"
@@ -499,13 +585,44 @@ async function submit() {
           </div>
         </template>
       </template>
-      <ProjectPicker
-        v-else-if="mode === 'move'"
-        v-model="project"
-        class="wide"
-        :disabled="pending"
-        label="目标项目"
-      />
+      <template v-else-if="mode === 'move'">
+        <div class="wide">
+          <strong
+            >从「{{ mask(hub.title) }}」移动 {{ group.length }} 项资源</strong
+          >
+          <div class="move-list">
+            <div v-for="r in group" :key="r.id" class="op-line">
+              <span class="op-grow">{{ mask(r.name) }}</span><small
+                >{{ r.type }} · {{ r.environment }}</small
+              >
+              <a-button
+                v-if="r.kind === 'database' && (r.busy || error)"
+                type="link"
+                size="small"
+                @click="disconnectDatabase(r.id)"
+                >断开连接</a-button
+              >
+            </div>
+          </div>
+        </div>
+        <ProjectPicker
+          :exclude="hub.project"
+          v-model="project"
+          class="wide"
+          :disabled="pending"
+          label="目标项目"
+        />
+        <div v-if="blocked.length" class="ops-note failure" role="alert">
+          请先断开数据库或关闭相关标签页，再移动「{{
+            blocked.map((r) => mask(r.name)).join("、")
+          }}」。
+        </div>
+        <div v-else class="ops-note">
+          {{
+            group.length > 1 ? "同一 SSH 主机及关联资源将一起移动。" : ""
+          }}确认后将解锁两个项目，用目标项目密钥重新加密已保存的凭据。环境和服务地址保持不变。
+        </div>
+      </template>
       <label v-else class="wide"
         >项目名称<a-input
           v-model:value="name"
@@ -519,10 +636,24 @@ async function submit() {
       </div>
     </div>
   </a-modal>
+  <ProjectManager v-if="hub.managing" />
   <ProjectCreator v-if="hub.projectPrompt" />
 </template>
 
 <style scoped>
+.move-list {
+  max-height: var(--op-input);
+  overflow: auto;
+  margin-top: var(--gap);
+}
+.move-list .op-line {
+  padding-block: var(--sm);
+  border-bottom: thin solid var(--grid);
+  overflow-wrap: anywhere;
+}
+.move-list small {
+  color: var(--secondary);
+}
 .ssh-result {
   overflow-wrap: anywhere;
   color: var(--secondary);

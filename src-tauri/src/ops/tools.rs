@@ -14,22 +14,33 @@ const SAMPLE: &str = r#"export LC_ALL=C
 test -r /proc/stat && test -r /proc/net/dev || exit 1
 awk '/^cpu / {printf "cpu %.0f %.0f\n",$2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat
 awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{print "mem",t,a}' /proc/meminfo
-df -Pk / | awk 'NR==2{print "disk",$2,$3}'
+df -Pk / | awk 'NR==2{print "disk",$2,$3,$4}'
 awk 'NR>2 && $1!="lo:"{r+=$2;t+=$10} END{printf "net %.0f %.0f\n",r,t}' /proc/net/dev
 awk '{print "load",$1,$2,$3}' /proc/loadavg
-df -Pk | awk 'NR>1 && $1 ~ /^\/dev\// {print "mount",$2,$3,$6}' | head -n 64
+df -Pk | awk 'NR>1 && $1 ~ /^\/dev\// {t=$2;u=$3;for(i=0;i<5;i++)sub(/^[^[:space:]]+[[:space:]]+/,"");print "mount",t,u,$0}' | head -n 64
 awk '$3 ~ /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ {print "io",$3,$6,$10}' /proc/diskstats | head -n 64
 (ps -eo pid=,pcpu=,pmem=,stat=,rss=,etime=,comm= --sort=-pcpu 2>/dev/null || ps -o pid,comm | awk 'NR>1{print $1,"-","-",$2}') | head -n 30"#;
 const NO_OUTPUT: &str = "无法打开执行通道，请确认主机支持独立命令会话";
 const COMMAND_TIMEOUT: &str = "等待结果超时，远端命令可能仍在执行，请核对后再试";
 pub(super) async fn execute(client: &Transport, cmd: &str, seconds: u64) -> Result<Value> {
-    timeout(Duration::from_secs(seconds), collect(client, cmd))
+    execute_input(client, cmd, seconds, &[]).await
+}
+pub(super) async fn execute_input(
+    client: &Transport,
+    cmd: &str,
+    seconds: u64,
+    input: &[u8],
+) -> Result<Value> {
+    timeout(Duration::from_secs(seconds), collect(client, cmd, input))
         .await
         .map_err(|_| COMMAND_TIMEOUT)?
 }
-async fn collect(client: &Transport, cmd: &str) -> Result<Value> {
+async fn collect(client: &Transport, cmd: &str, input: &[u8]) -> Result<Value> {
     let mut channel = client.channel_open_session().await.map_err(|_| NO_OUTPUT)?;
     channel.exec(true, cmd).await.map_err(|_| NO_OUTPUT)?;
+    if !input.is_empty() {
+        channel.data(input).await.map_err(|_| NO_OUTPUT)?;
+    }
     channel.eof().await.map_err(|_| NO_OUTPUT)?;
     let mut data = Vec::new();
     let mut code = None;
@@ -66,6 +77,7 @@ pub async fn ssh_batch(
     links: State<'_, Links>,
     session: String,
     targets: Vec<String>,
+    progress: tauri::ipc::Channel<Value>,
     command: String,
 ) -> Result<Vec<Value>> {
     if targets.is_empty()
@@ -94,6 +106,7 @@ pub async fn ssh_batch(
     }
     let tasks = hosts.into_iter().map(|h| {
         let command = &command;
+        let progress=&progress;
         async move {
             let result = execute(&h.client, command, 30).await;
             if let Ok(id) = uuid(&h.asset.id) {
@@ -103,12 +116,21 @@ pub async fn ssh_batch(
                     result.as_ref().is_ok_and(|r| r["code"] == 0),
                 )
             }
-            json!({"id":h.asset.id,"result":result.unwrap_or_else(|error|json!({"error":error}))})
+            let row=json!({"id":h.asset.id,"result":result.unwrap_or_else(|error|json!({"error":error}))});
+            let _=progress.send(row.clone());
+            row
         }
     });
     Ok(futures_util::future::join_all(tasks).await)
 }
-// 收藏按项目隔离，WebView 的持久存储只获得密文。实际替换后的参数和输出不写入。
+// 收藏按项目共享。手动录制的文本额外绑定主机 ID，两个用途不能互换。
+pub(super) fn book_scope(asset: &super::Asset, recording: bool) -> String {
+    if recording {
+        format!("ssh-recording-v1/{}/{}", asset.project, asset.id)
+    } else {
+        format!("ssh-book-v1/{}", asset.project)
+    }
+}
 #[tauri::command]
 pub fn ssh_book(
     service: State<Service>,
@@ -116,9 +138,10 @@ pub fn ssh_book(
     session: String,
     seal: bool,
     data: Vec<u8>,
+    recording: Option<bool>,
 ) -> Result<Vec<u8>> {
     let host = links.get(&session)?;
-    let scope = format!("ssh-book-v1/{}", host.asset.project);
+    let scope = book_scope(&host.asset, recording.unwrap_or(false));
     if data.len() > 2_000_000 || (seal && data.len() > 400_000) {
         return Err("收藏内容过大".into());
     }
@@ -132,7 +155,15 @@ pub fn ssh_book(
                 ttl: 0,
             },
         );
-        audit("ssh_book", uuid(&host.asset.id)?, result.is_ok());
+        audit(
+            if recording.unwrap_or(false) {
+                "ssh_recording"
+            } else {
+                "ssh_book"
+            },
+            uuid(&host.asset.id)?,
+            result.is_ok(),
+        );
         result
     } else {
         Ok(service.bin.vault.open(&scope, data)?.value)

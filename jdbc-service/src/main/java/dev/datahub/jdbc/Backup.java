@@ -116,6 +116,11 @@ public final class Backup {
                 return save(db);
             }
             Summary checked = consume(null, null);
+            if (request.path("drill").asBoolean()) {
+                problem = "演练需要不同名的 opshub_drill_ 专用空库和结构加数据备份";
+                require(checked.header.mode.equals("both") && target.database().startsWith("opshub_drill_")
+                        && !target.database().equalsIgnoreCase(checked.header.database), problem);
+            }
             if (action.equals("preview")) {
                 checkTarget(db, checked.header, false);
                 return checked.result();
@@ -361,7 +366,7 @@ public final class Backup {
                         }
                     }
                 }
-                if (db != null && rows > start) verify(db, t, s, rows - start);
+                if (db != null && (rows > start || request.path("drill").asBoolean())) verify(db, t, s, rows - start);
                 done++;
             }
             return new Summary(h, file.finish(), rows);

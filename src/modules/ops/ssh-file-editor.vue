@@ -1,5 +1,9 @@
 <script lang="ts">
 export interface RemoteDocument {
+  cache?: { draft: string; project: string };
+  compare?: boolean;
+  owner?: string;
+  draft?: string;
   line?: number;
   session: string;
   target: string;
@@ -39,10 +43,21 @@ import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
 import { api, shortcut } from "../../api/client";
 import { mask } from "../../api/privacy";
 import { sizeLabel } from "../../stores/ssh-transfers";
+import { useMonitoring } from "../../stores/monitoring";
+import { useOps } from "../../stores/ops";
 import { useWorkspace } from "../../stores/workspace";
 
-const props = defineProps<{ doc: RemoteDocument; connected: boolean }>();
-const emit = defineEmits<{ close: []; saved: [] }>();
+const props = defineProps<{
+  doc: RemoteDocument;
+  tabs: RemoteDocument[];
+  connected: boolean;
+}>();
+const emit = defineEmits<{
+  close: [];
+  saved: [];
+  hide: [];
+  switch: [RemoteDocument];
+}>();
 const file = props.doc;
 const path = mask(
   file.target + " · " + file.remote.replace(/\/$/, "") + "/" + file.name,
@@ -66,11 +81,13 @@ const types: Record<string, string> = {
 };
 const ext = file.name.toLowerCase().split(".").pop()!;
 const lang = Object.hasOwn(types, ext) ? types[ext] : "plaintext";
-const ws = useWorkspace();
+const ws = useWorkspace(),
+  hub = useOps(),
+  monitor = useMonitoring();
 const host = ref<HTMLDivElement>(),
   dirty = ref(false),
   wrap = ref(false),
-  diff = ref(false),
+  diff = ref(!!file.compare),
   saving = ref(false),
   failed = ref(""),
   cursor = ref({ lineNumber: 1, column: 1 });
@@ -80,7 +97,7 @@ const mixed =
   /\r(?!\n)/.test(file.text);
 const eol = file.text.includes("\r\n") ? "CRLF" : "LF";
 const disabled = computed(
-  () => !dirty.value || saving.value || !props.connected,
+  () => !dirty.value || saving.value || reading.value || !props.connected,
 );
 let model: monaco.editor.ITextModel,
   original: monaco.editor.ITextModel | undefined;
@@ -89,7 +106,70 @@ let instance:
   | monaco.editor.IStandaloneDiffEditor
   | undefined;
 let editor: monaco.editor.IStandaloneCodeEditor;
-let initialVersion: number;
+const jumpLine = ref(1);
+function jump() {
+  const line = Math.min(
+    model.getLineCount(),
+    Math.max(1, Math.trunc(jumpLine.value) || 1),
+  );
+  editor.setPosition({ lineNumber: line, column: 1 });
+  editor.revealLineInCenter(line);
+  editor.focus();
+}
+async function compareRemote() {
+  const session = file.session;
+  reading.value = true;
+  try {
+    const latest = await api<{ text: string; version: string }>("ssh_files", {
+      session,
+      request: { action: "read", remote: file.remote, name: file.name },
+    });
+    if (!props.connected || session !== file.session || model.isDisposed())
+      return;
+    if (latest.version === file.version) {
+      message.info("远端版本未变化");
+      return;
+    }
+    original?.setValue(latest.text);
+    file.text = latest.text;
+    file.version = latest.version;
+    diff.value = true;
+    restoring.value = "";
+    syncDraft();
+    mountEditor();
+    failed.value = "左侧为最新远端内容，右侧为草稿。请手动合并后重新确认保存。";
+  } catch (e) {
+    failed.value = mask(String(e));
+  } finally {
+    reading.value = false;
+  }
+}
+let flushTimer: number | undefined;
+let queue = Promise.resolve();
+function flush(clear = false) {
+  window.clearTimeout(flushTimer);
+  flushTimer = undefined;
+  if (!file.cache) return;
+  const content =
+    clear || file.draft === undefined
+      ? ""
+      : JSON.stringify({ text: file.draft, version: file.version });
+  queue = queue
+    .then(async () => {
+      await api("workspace_snapshot", { ...file.cache, content });
+    })
+    .catch(() => {
+      message.warning("本机加密草稿保存失败，请保留当前标签");
+    });
+}
+function syncDraft() {
+  const v = model.getValue(monaco.editor.EndOfLinePreference.TextDefined, true);
+  dirty.value = v !== file.text;
+  file.draft = dirty.value ? v : undefined;
+  window.clearTimeout(flushTimer);
+  flushTimer = window.setTimeout(() => flush(), 350);
+  if (!dirty.value) restoring.value = "";
+}
 function mountEditor() {
   if (!host.value) return;
   const pos = editor?.getPosition();
@@ -138,12 +218,9 @@ function mountEditor() {
 onMounted(() => {
   const env = self as typeof self & { MonacoEnvironment: monaco.Environment };
   env.MonacoEnvironment ??= { getWorker: () => new EditorWorker() };
-  model = monaco.editor.createModel(file.text, lang);
-  initialVersion = model.getAlternativeVersionId();
-  model.onDidChangeContent(() => {
-    dirty.value = model.getAlternativeVersionId() !== initialVersion;
-    if (!dirty.value) restoring.value = "";
-  });
+  model = monaco.editor.createModel(file.draft ?? file.text, lang);
+  dirty.value = file.draft !== undefined;
+  model.onDidChangeContent(syncDraft);
   mountEditor();
   if (file.line) {
     editor.setPosition({ lineNumber: file.line, column: 1 });
@@ -151,6 +228,7 @@ onMounted(() => {
   }
 });
 onBeforeUnmount(() => {
+  if (flushTimer !== undefined) flush();
   instance?.dispose();
   model?.dispose();
   original?.dispose();
@@ -161,13 +239,19 @@ function action(id: string) {
 }
 function leave() {
   if (saving.value) return;
-  if (!dirty.value) return emit("close");
+  if (!dirty.value) {
+    flush(true);
+    return emit("close");
+  }
   Modal.confirm({
     title: "放弃未保存的修改？",
     content: path,
     okText: "放弃修改",
     cancelText: "继续编辑",
-    onOk: () => emit("close"),
+    onOk: () => {
+      flush(true);
+      emit("close");
+    },
   });
 }
 type Backup = { name: string; modified?: number; size: number };
@@ -236,6 +320,7 @@ function save() {
     message.info("文件内容没有变化");
     return;
   }
+  const savedSession = file.session;
   saving.value = true;
   editor.updateOptions({ readOnly: true });
   function unlock() {
@@ -257,6 +342,8 @@ function save() {
     onCancel: unlock,
     async onOk() {
       try {
+        if (!props.connected || file.session !== savedSession)
+          throw Error("会话已变化，请重新核对");
         const result = await api<{ backup: string }>("ssh_files", {
           session: file.session,
           request: {
@@ -267,11 +354,24 @@ function save() {
             text,
           },
         });
+        const assetId = hub.shells.find(
+          (s) => s.session === savedSession,
+        )?.assetId;
+        const machine = hub.assets.find((a) => a.id === assetId);
+        if (machine)
+          monitor.notice(
+            machine.project,
+            machine,
+            restoring.value ? "已恢复文件历史版本" : "已备份并保存文件",
+          );
         message.success("已保存，备份路径 " + mask(result.backup), 6);
+        flush(true);
         emit("saved");
       } catch (e) {
         failed.value = mask(String(e));
         unlock();
+        if (failed.value.includes("远端内容已变化") && props.connected)
+          await compareRemote();
       }
     },
   });
@@ -293,6 +393,21 @@ function save() {
         }}<small v-if="dirty" class="dirty">未保存</small>
       </div></template
     >
+    <div class="op-line editor-tabs">
+      <button
+        v-for="d in tabs"
+        :key="d.remote + '/' + d.name"
+        :title="mask(d.remote)"
+        :disabled="saving || reading"
+        :class="{ on: d === file }"
+        @click="emit('switch', d)"
+      >
+        {{ mask(d.name) }}{{ d.draft !== undefined ? " •" : "" }}
+      </button>
+      <button :disabled="saving || reading" @click="emit('hide')">
+        ＋ 打开其他文件
+      </button>
+    </div>
     <div class="file-editor">
       <div class="op-line bar">
         <span class="op-grow" :title="path">{{ path }}</span>
@@ -325,6 +440,14 @@ function save() {
             · {{ sizeLabel(b.size) }} · {{ b.name.slice(-12) }}</a-button
           >
         </a-modal>
+        <input
+          type="number"
+          aria-label="行号"
+          min="1"
+          v-model.number="jumpLine"
+          class="line-no"
+          @keydown.enter="jump"
+        /><button @click="jump">跳行</button>
         <a-button type="text" title="撤销" @click="action('undo')"
           ><Undo2
         /></a-button>
@@ -373,11 +496,20 @@ function save() {
       </div>
       <div role="alert" v-if="!connected || failed" class="failed">
         {{
-          !connected ? "原会话已断开，草稿已保留，请先复制内容再关闭。" : failed
+          !connected
+            ? "原会话已断开，草稿暂存在此终端标签内。重连原主机后可继续。"
+            : failed
         }}
       </div>
     </div>
     <template #footer
+      ><a-button :disabled="saving || reading" @click="emit('hide')"
+        >保留标签</a-button
+      >
+      <a-button
+        :disabled="!connected || reading || saving"
+        @click="compareRemote"
+        >对比远端最新版</a-button
       ><a-button @click="leave" :disabled="saving">取消</a-button
       ><a-button
         type="primary"
@@ -390,6 +522,17 @@ function save() {
   </a-modal>
 </template>
 <style scoped>
+.editor-tabs {
+  overflow: auto;
+  white-space: nowrap;
+}
+.line-no {
+  width: 6em;
+  background: var(--panel);
+  color: inherit;
+  border: 1px solid var(--line);
+}
+
 .file-editor {
   height: 61vh;
   display: flex;

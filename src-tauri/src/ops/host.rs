@@ -131,6 +131,32 @@ fn validate_process() {
     assert!(process_command("terminate", "12:12345:67890").is_ok());
 }
 
+fn disk_command(path: &str) -> Result<String> {
+    if !path.starts_with('/')
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part == "..")
+    {
+        return Err("请输入不含上级跳转的绝对目录".into());
+    }
+    Ok(format!(
+        "python3 -I -c {} {}",
+        super::engine::quote(include_str!("disk-usage.py")),
+        super::engine::quote(path)
+    ))
+}
+
+#[test]
+fn disk_path_is_a_single_absolute_argument() {
+    for path in ["", "relative", "/tmp/../var", "/tmp/\n", "/tmp/\0"] {
+        assert!(disk_command(path).is_err());
+    }
+    let path = "/a b/'demo'";
+    assert!(disk_command(path)
+        .unwrap()
+        .ends_with(&super::engine::quote(path)));
+}
+
 #[tauri::command]
 pub async fn ssh_host(
     links: State<'_, Links>,
@@ -143,6 +169,141 @@ pub async fn ssh_host(
     }
     let live = links.get(&session)?;
     let id = uuid(&live.asset.id)?;
+    if matches!(
+        action.as_str(),
+        "forwardList" | "forwardOpen" | "forwardClose"
+    ) {
+        if action != "forwardList" {
+            let detail = if action == "forwardOpen" {
+                let (host, port) = super::tunnel::endpoint(&unit)?;
+                format!("开启至 {host}:{port} 的本机转发")
+            } else {
+                let rows = super::tunnel::manage(&live, "forwardList", "").await?;
+                let row = rows
+                    .as_array()
+                    .and_then(|a| a.iter().find(|v| v["id"] == unit))
+                    .ok_or("转发已结束")?;
+                format!(
+                    "停止本机端口 {} 至 {}:{} 的转发",
+                    row["local"], row["host"], row["port"]
+                )
+            };
+            crate::backup::confirm(format!(
+                "{} · {} · {detail}",
+                live.asset.env, live.asset.name
+            ))
+            .await?;
+            if !std::sync::Arc::ptr_eq(&live, &links.get(&session)?) {
+                return Err("会话已变化".into());
+            }
+        }
+        let result = super::tunnel::manage(&live, &action, &unit).await;
+        return super::audited(&format!("ssh_{action}"), id, result);
+    }
+    if matches!(action.as_str(), "linuxInfo" | "linuxChange") {
+        let o: Value = serde_json::from_str(&unit).map_err(|_| "参数异常")?;
+        let op = o["op"].as_str().ok_or("操作无效")?;
+        if unit.len() > 24000
+            || !matches!(
+                op,
+                "report"
+                    | "accounts"
+                    | "last"
+                    | "systemInfo"
+                    | "renameBatch"
+                    | "hashFiles"
+                    | "keys"
+                    | "newUser"
+                    | "newGroup"
+                    | "join"
+                    | "leave"
+                    | "keyAdd"
+                    | "keyRemove"
+                    | "chmod"
+                    | "chown"
+                    | "chgrp"
+            )
+        {
+            return Err("操作无效".into());
+        }
+        let change = !matches!(
+            op,
+            "report" | "accounts" | "last" | "keys" | "systemInfo" | "hashFiles"
+        );
+        if change != (action == "linuxChange") {
+            return Err("操作类型不符".into());
+        }
+        if change {
+            let mut display = o.clone();
+            if op == "keyAdd" {
+                let key = o["value"].as_str().ok_or("公钥无效")?;
+                if !key.starts_with("ssh-") {
+                    return Err("仅支持 OpenSSH 公钥".into());
+                }
+                display["value"] = json!(format!(
+                    "公钥尾部 …{}",
+                    key.chars()
+                        .rev()
+                        .take(16)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                ));
+            }
+            crate::backup::confirm(format!(
+                "{} · {} · {} \n{} \n按当前用户权限立即执行，无法自动撤销",
+                live.asset.env, live.asset.name, op, display
+            ))
+            .await?;
+            if !std::sync::Arc::ptr_eq(&live, &links.get(&session)?) {
+                return Err("会话已变化".into());
+            }
+        }
+        let cmd = format!(
+            "python3 -I -c {}",
+            super::engine::quote(include_str!("linux-admin.py"))
+        );
+        let result = async {
+            let data = super::tools::execute_input(&live.client, &cmd, 20, unit.as_bytes()).await?;
+            if data["code"] != 0 || data["truncated"] != false {
+                return Err("请核对 Linux 工具、权限和参数，可能存在部分完成的操作，请刷新".into());
+            }
+            serde_json::from_str(data["output"].as_str().unwrap_or(""))
+                .map_err(|_| "主机返回格式无效".into())
+        }
+        .await;
+        // 批量权限操作会返回逐项结果，部分失败也要计入审计。
+        let complete = result.as_ref().is_ok_and(|value: &serde_json::Value| {
+            !matches!(op, "renameBatch" | "chmod" | "chown" | "chgrp")
+                || value.as_array().is_some_and(|rows| {
+                    !rows.is_empty()
+                        && rows
+                            .iter()
+                            .all(|row| row.as_str().is_some_and(|s| s.ends_with(" · 已完成")))
+                })
+        });
+        crate::audit(&format!("ssh_{op}"), id, complete);
+        return result;
+    }
+    if action == "cronSave" {
+        let result = super::crontab::save(&links, &session, &live, &unit).await;
+        return super::audited("ssh_cron_save", id, result);
+    }
+    if action == "crontab" {
+        return super::crontab::list(&live).await;
+    }
+    if action == "diskUsage" {
+        let data = execute(&live.client, &disk_command(&unit)?, 18).await?;
+        if data["code"] == 2 {
+            return Err("目录不可读，请检查路径、权限和符号链接".into());
+        }
+        if data["code"] != 0 || data["truncated"] != false {
+            return Err("磁盘分析需要 Linux /proc 和 Python 3.7+，请检查运行环境".into());
+        }
+        return serde_json::from_str(data["output"].as_str().unwrap_or_default())
+            .map_err(|_| "磁盘分析结果无效，请重试".into());
+    }
     if action == "journal" {
         validate_unit(&unit)?;
         let cmd = format!("journalctl --no-pager -n 200 -o short-iso --unit={unit}");

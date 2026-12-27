@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   ref,
+  h,
   reactive,
   computed,
   onMounted,
@@ -30,8 +31,12 @@ import {
   Search,
   LoaderCircle,
 } from "lucide-vue-next";
+import FileWindow from "./file-window.vue";
+const segment = ref<{ name: string; remote: string }>();
+import SshPeerFiles from "./ssh-peer-files.vue";
+import { listen } from "@tauri-apps/api/event";
 import { useOps } from "../../stores/ops";
-import { api } from "../../api/client";
+import { api, desktop } from "../../api/client";
 import { mask, isSensitiveName } from "../../api/privacy";
 import { useTransfers, sizeLabel } from "../../stores/ssh-transfers";
 import type { RemoteDocument } from "./ssh-file-editor.vue";
@@ -42,6 +47,7 @@ const props = defineProps<{
   cwd?: string;
 }>();
 const emit = defineEmits<{
+  analyze: [path: string];
   visited: [path: string];
   follow: [path: string];
   directory: [path?: string];
@@ -133,6 +139,123 @@ const actions = {
 };
 type Operation = keyof typeof actions;
 const operation = ref<{ action: Operation; source: string; value: string }>();
+const permission = ref("chmod"),
+  permissionValue = ref(""),
+  bulkPermissions = ref(false);
+const renameOpen = ref(false),
+  prefix = ref(""),
+  suffix = ref("");
+const candidates = computed(() => selected.value[1].map((r) => r.name));
+const targets = computed(() =>
+  candidates.value.map((n) => prefix.value + n + suffix.value),
+);
+function fileBatch(rename: boolean) {
+  const names = candidates.value,
+    path = panes[1].path;
+  if (
+    !names.length ||
+    names.length > 100 ||
+    selected.value[1].some((r) => r.dir)
+  )
+    return message.warning("请选择 1 至 100 个普通文件");
+  const unit = JSON.stringify({
+    op: rename ? "renameBatch" : "hashFiles",
+    names,
+    path,
+    targets: rename ? targets.value : [],
+  });
+  const session = props.session;
+  const submit = () =>
+    task(rename ? "正在改名" : "正在校验", async () => {
+      if (session !== props.session || panes[1].path !== path)
+        throw Error("会话或路径已变化");
+      const rows = await api<string[]>("ssh_host", {
+        session,
+        action: rename ? "linuxChange" : "linuxInfo",
+        unit,
+      });
+      renameOpen.value = false;
+      Modal.info({
+        title: rename ? "改名结果" : "SHA-256",
+        content: rows
+          .map((row) => {
+            const i = row.lastIndexOf(" · ");
+            return i < 0 ? mask(row) : mask(row.slice(0, i)) + row.slice(i);
+          })
+          .join("；"),
+      });
+      if (rename) await list(1);
+    });
+  if (!rename) return submit();
+  Modal.confirm({
+    title: mask(props.target + " · " + path),
+    content:
+      mask(names.map((n, i) => n + " → " + targets.value[i]).join("；")) +
+      "。不覆盖，可能部分完成。",
+    okText: "继续核对",
+    cancelText: "取消",
+    onOk: submit,
+  });
+}
+function changePermissions() {
+  const names = selected.value[1].map((r) => r.name),
+    path = panes[1].path;
+  const unit = JSON.stringify({
+    op: permission.value,
+    value: permissionValue.value,
+    path,
+    names,
+  });
+  Modal.confirm({
+    title:
+      mask(props.target) +
+      " · " +
+      permission.value +
+      " " +
+      mask(permissionValue.value),
+    content: mask(path + " · " + names.join("、")) + "，逐项修改，不递归。",
+    okText: "继续核对",
+    cancelText: "取消",
+    onOk() {
+      bulkPermissions.value = false;
+      return task("正在修改权限", async () => {
+        const rows = await api<string[]>("ssh_host", {
+          session: props.session,
+          action: "linuxChange",
+          unit,
+        });
+        Modal.info({ title: "权限结果", content: mask(rows.join("、")) });
+        await list(1);
+      });
+    },
+  });
+}
+const dropZone = ref<HTMLElement>();
+let stopDrop: (() => void) | undefined;
+onMounted(async () => {
+  if (!desktop) return;
+  stopDrop = await listen("ssh-file-drop", async () => {
+    if (
+      !mounted ||
+      busy.value ||
+      !dropZone.value?.getClientRects().length ||
+      !panes[1].path
+    )
+      return;
+    const dest = panes[1].path;
+    try {
+      const listing = await call<Listing>("drop");
+      if (!mounted || dest !== panes[1].path) return;
+      panes[0] = listing;
+      marks.value[0].clear();
+      transfer(0, listing.rows);
+    } catch (e) {
+      message.error(String(e));
+    }
+  });
+  if (!mounted) stopDrop();
+});
+onBeforeUnmount(() => stopDrop?.());
 let mounted = true;
 function call<T>(action: string, params: Record<string, unknown> = {}) {
   return api<T>("ssh_files", {
@@ -178,7 +301,93 @@ async function list(i: number, path = panes[i].path, choose = false) {
 function load(i: number, path?: string, choose = false) {
   void task("正在读取目录", () => list(i, path, choose));
 }
-defineExpose({ refresh: () => load(1) });
+type Difference = {
+  name: string;
+  state: string;
+  version: string;
+  source: string;
+  size: number;
+  selected: boolean;
+  result?: string;
+};
+const differences = ref<Difference[]>([]),
+  comparing = ref(false),
+  ignore = ref(".git,node_modules,.env,*.tmp");
+const syncDirs = () => ({
+  mode: panes[0].rootId,
+  local: panes[0].path,
+  remote: panes[1].path,
+});
+let compared = "";
+function compareDirs() {
+  differences.value = [];
+  comparing.value = true;
+  const req = syncDirs();
+  void task("目录对比", async () => {
+    const rows = await call<Difference[]>("compareDirs", {
+      ...req,
+      names: ignore.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
+    compared = JSON.stringify(req);
+    differences.value = rows.map((r) => ({
+      ...r,
+      selected: r.state === "新增",
+    }));
+  });
+}
+function syncFiles(down = false) {
+  const rows = differences.value.filter((r) => r.selected && !r.result);
+  if (rows.some((r) => r.state === (down ? "新增" : "仅远端")))
+    return message.warning("选择中有反方向的文件，请调整勾选");
+  const direction = down ? "下载" : "上传";
+  if (!rows.length) return message.info("请选择新增或覆盖项");
+  const req = syncDirs();
+  Modal.confirm({
+    title: "确认增量" + direction + " " + rows.length + " 个文件",
+    content: mask(
+      props.target +
+        " · " +
+        req.remote +
+        " · 覆盖 " +
+        rows.filter((r) => r.state === "覆盖").length +
+        " 项，先备份，不删除。" +
+        rows.map((r) => r.name).join("、"),
+    ),
+    okText: "开始" + direction,
+    onOk: () =>
+      task("增量" + direction, async () => {
+        if (compared !== JSON.stringify(req))
+          throw Error("目录已变化，请重新对比");
+        for (const row of rows) {
+          if (!mounted) break;
+          try {
+            await call(down ? "syncDownload" : "syncFile", {
+              ...req,
+              name: row.name,
+              text: row.source,
+              version: row.version,
+            });
+            row.result = "已" + direction;
+            row.selected = false;
+          } catch (e) {
+            row.result = mask(String(e));
+          }
+        }
+        if (mounted) await list(down ? 0 : 1, down ? req.local : req.remote);
+      }),
+  });
+}
+defineExpose({
+  refresh: () => load(1),
+  openMount(path: string) {
+    if (busy.value) return false;
+    load(1, path);
+    return true;
+  },
+});
 function up(i: number) {
   load(i, panes[i].path.split("/").slice(0, -1).join("/") || (i ? "/" : ""));
 }
@@ -254,6 +463,34 @@ function toggle(i: number, rows: Row[], on: boolean) {
     else marks.value[i].delete(r.name);
   }
 }
+function pack() {
+  const names = selected.value[1].map((v) => v.name),
+    mode = panes[0].rootId,
+    remote = panes[1].path,
+    local = panes[0].path,
+    session = props.session;
+  if (!mode || !remote) return message.info("请先选择本机文件夹");
+  const name = "OpsHub-" + Date.now() + ".zip";
+  Modal.confirm({
+    title: "打包下载 " + names.length + " 项？",
+    content:
+      mask(
+        props.target +
+          " · " +
+          names.slice(0, 5).join("、") +
+          " → " +
+          full(0, name),
+      ) + "。含隐藏文件，最多 1000 项、32 MiB，不跟随链接。",
+    okText: "继续确认",
+    onOk: () =>
+      task("正在打包下载", async () => {
+        if (props.session !== session) throw Error("会话已变化");
+        await call("packZip", { mode, remote, local, names, name });
+        message.success("已下载 " + name);
+        if (mounted) await list(0);
+      }),
+  });
+}
 function transfer(i: number, rows: Row[]) {
   if (!rows.length || busy.value) return;
   const [local, server] = panes;
@@ -265,6 +502,7 @@ function transfer(i: number, rows: Row[]) {
     message.info("一次最多选择 256 项，请分批传输");
     return;
   }
+  let policy = "stop";
   const action = i ? "下载" : "上传";
   const names =
     rows
@@ -286,9 +524,26 @@ function transfer(i: number, rows: Row[]) {
           ? "文件夹"
           : "文件"
         : " " + rows.length + " 项"),
-    content:
-      mask(props.target + " · " + names + " → " + dest) +
-      "。包含子目录及隐藏文件，同名目标不覆盖。",
+    content: h("div", [
+      mask(props.target + " · " + names + " → " + dest),
+      h("p", "包含子目录及隐藏文件。同名文件处理"),
+      h(
+        "select",
+        {
+          "aria-label": "同名文件处理",
+          onChange: (e: Event) =>
+            (policy = (e.target as HTMLSelectElement).value),
+        },
+        Object.entries({
+          stop: "停止，不覆盖",
+          skip: "跳过",
+          rename: "自动改名",
+          newer: "仅源文件较新时覆盖",
+          overwrite: "备份后覆盖",
+        }).map(([value, label]) => h("option", { value }, label)),
+      ),
+      h("p", "除停止外，同名目录将合并。覆盖前逐个确认并保留 .bak。"),
+    ]),
     okText: action,
     onOk: () => {
       if (!mounted) return;
@@ -296,7 +551,7 @@ function transfer(i: number, rows: Row[]) {
         queue.add(
           props.host,
           props.session,
-          { ...req, action: i ? "download" : "upload" },
+          { ...req, policy, action: i ? "download" : "upload" },
           dest + req.name,
         );
       marks.value[i].clear();
@@ -520,6 +775,90 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
+  <a-modal
+    v-model:open="renameOpen"
+    title="远端批量改名"
+    ok-text="预览"
+    :ok-button-props="{ disabled: !prefix && !suffix }"
+    @ok="fileBatch(true)"
+  >
+    <div class="ops-form">
+      <a-input v-model:value="prefix" placeholder="文件名前缀" /><a-input
+        v-model:value="suffix"
+        placeholder="文件名后缀"
+      />
+    </div>
+    <p v-for="(n, i) in candidates.slice(0, 8)" :key="n">
+      {{ mask(n) }} → {{ mask(targets[i]) }}
+    </p></a-modal
+  >
+  <a-modal
+    v-model:open="bulkPermissions"
+    title="批量修改权限"
+    ok-text="预览"
+    @ok="changePermissions"
+    ><select v-model="permission">
+      <option>chmod</option>
+      <option>chown</option>
+      <option>chgrp</option></select
+    ><a-input
+      v-model:value="permissionValue"
+      placeholder="三位八进制权限、用户或组名"
+  /></a-modal>
+  <FileWindow
+    v-if="segment"
+    v-bind="segment"
+    :session="props.session"
+    @close="segment = undefined"
+  />
+  <a-modal
+    v-model:open="comparing"
+    title="本机 → 远端 · 目录对比"
+    width="min(90vw,var(--object-drawer))"
+    :footer="null"
+  >
+    <p>
+      {{ mask(props.target) }} · {{ mask(panes[1].path) }} ·
+      新增表示仅本机。按选中方向同步差异，不删除。覆盖限 8 MiB 以内文本。
+    </p>
+    <div class="op-line">
+      <a-input
+        class="op-grow"
+        v-model:value="ignore"
+        @change="differences = []"
+        placeholder="忽略名称或 *.后缀，逗号分隔"
+      /><button :disabled="!!busy" @click="compareDirs">重新比较</button
+      ><button :disabled="!!busy" @click="syncFiles()">上传选中</button
+      ><button :disabled="!!busy" @click="syncFiles(true)">下载选中</button
+      ><button
+        :disabled="!!busy"
+        @click="
+          differences.forEach(
+            (d) => (d.selected = !d.result && d.state === '仅远端'),
+          )
+        "
+      >
+        选中仅远端
+      </button>
+    </div>
+    <p>{{ busy || error || "共 " + differences.length + " 项" }}</p>
+    <div class="sync-rows">
+      <label v-for="d in differences" :key="d.name" class="op-line"
+        ><input
+          type="checkbox"
+          :disabled="
+            !!busy ||
+            !!d.result ||
+            !['新增', '覆盖', '仅远端'].includes(d.state)
+          "
+          v-model="d.selected"
+        /><span class="op-grow">{{ mask(d.name) }}</span
+        >{{ d.size != null ? sizeLabel(d.size) : "" }} ·
+        {{ d.result || d.state }}</label
+      >
+    </div>
+  </a-modal>
+
   <a-modal v-model:open="searching" title="搜索远端目录" :footer="null">
     <p>{{ mask(panes[1].path) }} · 内容搜索限 1 MiB 内文本，显示首次命中行</p>
     <div class="op-line">
@@ -576,6 +915,24 @@ onBeforeUnmount(() => {
     >
       <header class="op-line">
         <b>{{ sides[i] }}</b>
+        <SshPeerFiles
+          :session="session"
+          :distribute="!i"
+          :root="panes[0].rootId"
+          :local="panes[0].path"
+          :remote="panes[1].path"
+          :name="
+            selected[i].length === 1 && !selected[i][0].dir
+              ? selected[i][0].name
+              : undefined
+          "
+        /><button
+          v-if="!i"
+          :disabled="!!busy || !pane.rootId || !panes[1].path"
+          @click="compareDirs"
+        >
+          目录对比
+        </button>
         <button
           v-if="!i && drag?.from === 1"
           class="op-grow"
@@ -674,6 +1031,13 @@ onBeforeUnmount(() => {
             ></a-dropdown
           >
           <button
+            title="当前目录容量排行"
+            :disabled="!pane.path || !!busy"
+            @click="emit('analyze', pane.path)"
+          >
+            容量
+          </button>
+          <button
             title="新建目录"
             :disabled="!!busy || !pane.path"
             @click="begin('mkdir')"
@@ -711,10 +1075,27 @@ onBeforeUnmount(() => {
           placeholder="筛选名称"
           @input="marks[i].clear()"
         />
+        <small v-if="i"
+          ><span :ref="(el) => (dropZone = el as HTMLElement)">{{
+            selected[i].length ? "" : "支持拖入上传"
+          }}</span></small
+        >
         <template v-if="i && selected[i].length"
           ><button v-if="bin" :disabled="!!busy" @click="prepare('restore')">
             还原</button
           ><template v-else
+            ><button :disabled="!!busy" @click="bulkPermissions = true">
+              权限</button
+            ><button :disabled="!!busy" @click="fileBatch(false)">校验</button
+            ><button
+              :disabled="!!busy"
+              @click="
+                prefix = suffix = '';
+                renameOpen = true;
+              "
+            >
+              批量改名</button
+            ><button :disabled="!!busy" @click="pack">打包下载</button
             ><button :disabled="!!busy" @click="prepare('batchMove')">
               移动</button
             ><button :disabled="!!busy" @click="prepare('trash')">
@@ -799,20 +1180,25 @@ onBeforeUnmount(() => {
               ><a-menu
                 @click="
                   ({ key }) =>
-                    key === 'relay'
-                      ? relay([row])
-                      : key === 'trash' || key === 'restore'
-                        ? prepare(key, [row])
-                        : key === 'tail'
-                          ? emit(
-                              'follow',
-                              (panes[1].path === '/' ? '' : panes[1].path) +
-                                '/' +
-                                row.name,
-                            )
-                          : begin(key as Operation, row)
+                    key === 'segment'
+                      ? (segment = { name: row.name, remote: panes[1].path })
+                      : key === 'relay'
+                        ? relay([row])
+                        : key === 'trash' || key === 'restore'
+                          ? prepare(key, [row])
+                          : key === 'tail'
+                            ? emit(
+                                'follow',
+                                (panes[1].path === '/' ? '' : panes[1].path) +
+                                  '/' +
+                                  row.name,
+                              )
+                            : begin(key as Operation, row)
                 "
               >
+                <a-menu-item v-if="!row.dir" key="segment"
+                  >分段查看大文件</a-menu-item
+                >
                 <a-menu-item v-if="!bin" key="relay"
                   >传到其他服务器</a-menu-item
                 >
@@ -1060,5 +1446,14 @@ input[type="checkbox"] {
   to {
     transform: rotate(360deg);
   }
+}
+.sync-rows {
+  max-height: 50vh;
+  overflow: auto;
+}
+.sync-rows label {
+  padding: var(--gap);
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
 </style>

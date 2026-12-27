@@ -33,7 +33,7 @@ impl Route {
         }
         Ok(())
     }
-    fn check(&self, a: &Asset, env: &str) -> Result<()> {
+    pub(super) fn check(&self, a: &Asset, env: &str) -> Result<()> {
         self.check_project(&a.project)?;
         if a.env != env
             || a.kind != "ssh"
@@ -154,7 +154,7 @@ mod tests {
             service.links.clone(),
             a,
             client.clone(),
-            session,
+            session.clone(),
             [80, 24],
             tauri::ipc::Channel::new(|_| Ok(())),
             None,
@@ -162,6 +162,32 @@ mod tests {
         .await
         .unwrap();
         let db = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        // 模拟用户独立开启转发，只有当前会话可停止，已有流也应释放。
+        timeout(Duration::from_secs(5), async {
+            let live = service.links.get(&session).unwrap();
+            let dest =
+                serde_json::to_string(&("127.0.0.1", db.local_addr().unwrap().port())).unwrap();
+            let rows = manage(&live, "forwardOpen", &dest).await.unwrap();
+            assert!(manage(&live, "forwardOpen", &dest).await.is_err());
+            assert_eq!(manage(&live, "forwardList", "").await.unwrap(), rows);
+            let local_port = rows[0]["local"].as_u64().unwrap() as u16;
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+                .await
+                .unwrap();
+            let (mut peer, _) = db.accept().await.unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            let mut buffer = [0; 4];
+            peer.read_exact(&mut buffer).await.unwrap();
+            assert_eq!(&buffer, b"ping");
+            assert!(manage(&live, "forwardClose", "unknown").await.is_err());
+            let remaining = manage(&live, "forwardClose", rows[0]["id"].as_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(remaining, serde_json::json!([]));
+            assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
         let mut profile = Profile {
             kind: "postgres".into(),
             name: "test".into(),
@@ -220,5 +246,90 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+}
+
+// 手工转发绑定当前 PTY 的生命周期。断开时立即释放监听和所有子连接。
+#[derive(Serialize)]
+pub(super) struct Forward {
+    id: String,
+    host: String,
+    port: u16,
+    local: u16,
+    #[serde(skip)]
+    lease: Lease,
+}
+pub(super) type Forwards = std::sync::Mutex<Option<Vec<Forward>>>;
+pub(super) fn endpoint(text: &str) -> Result<(String, u16)> {
+    let (host, port): (String, u16) = serde_json::from_str(text).map_err(|_| "转发地址格式无效")?;
+    if port == 0
+        || host.len() > 253
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err("请输入主机名或 IPv4 和有效端口".into());
+    }
+    Ok((host, port))
+}
+pub(super) async fn manage(
+    live: &super::managed::Live,
+    action: &str,
+    unit: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let new = match action {
+        "forwardOpen" => {
+            let (host, port) = endpoint(unit)?;
+            let (local, lease) = forward(live.client.clone(), host.clone(), port).await?;
+            Some(Forward {
+                id: uuid::Uuid::new_v4().to_string(),
+                host,
+                port,
+                local,
+                lease,
+            })
+        }
+        "forwardClose" | "forwardList" => None,
+        _ => return Err("无效转发操作".into()),
+    };
+    let mut state = live.forwards.lock().map_err(|_| ERROR)?;
+    let entries = state.as_mut().ok_or("会话已关闭")?;
+    entries.retain(|entry| !entry.lease.0.is_finished());
+    if let Some(item) = new {
+        if entries.len() >= 8
+            || entries
+                .iter()
+                .any(|entry| entry.host.eq_ignore_ascii_case(&item.host) && entry.port == item.port)
+        {
+            return Err("转发重复或本会话已达 8 条上限".into());
+        }
+        entries.push(item);
+    } else if action == "forwardClose" {
+        let index = entries
+            .iter()
+            .position(|entry| entry.id == unit)
+            .ok_or("转发已关闭")?;
+        entries.remove(index);
+    }
+    Ok(json!(entries))
+}
+#[test]
+fn manual_forward_validates_destination() {
+    assert!(endpoint(r#"["db.example.invalid",5432]"#).is_ok());
+    for bad in [
+        r#"["db",0]"#,
+        r#"["db",65536]"#,
+        r#"["x/../y",80]"#,
+        r#"["a b",1]"#,
+        r#"["db..net",80]"#,
+    ] {
+        assert!(endpoint(bad).is_err());
     }
 }

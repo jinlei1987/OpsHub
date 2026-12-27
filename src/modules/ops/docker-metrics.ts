@@ -10,6 +10,7 @@ export interface Sample {
   values: (number | null)[];
   counters: (number | null)[];
   raw: Stats;
+  memoryMiB: number | null;
 }
 function bytes(value: string) {
   const m = value?.trim().match(/^([\d.]+)\s*([kmgtp]?)i?b$/i);
@@ -53,6 +54,12 @@ export function sample(previous: Sample[], s: Stats) {
   ];
   return [
     ...previous.filter((v) => v.time >= time - 1800000).slice(-899),
-    { time, counters, values, raw: s },
+    {
+      time,
+      counters,
+      values,
+      raw: s,
+      memoryMiB: mem === null ? null : Math.ceil(mem / 1048576),
+    },
   ];
 }

@@ -147,3 +147,84 @@ fn paths() {
     assert!(tree.push("./a/b", false, &b"ok"[..]).is_ok());
     assert!(tree.push("a/b/c", false, &b""[..]).is_err());
 }
+
+// 经 SFTP 在本机压缩，不在远端创建压缩包，也不拼接 shell 命令。
+pub(super) async fn download(s: &SftpSession, root: &Path, r: &Request) -> Result<Value> {
+    if r.mode != root_id(root)
+        || r.names.is_empty()
+        || r.names.len() > 256
+        || !filename(&r.name)
+        || !r.name.ends_with(".zip")
+        || r.names.iter().any(|n| !filename(n))
+    {
+        return Err(INVALID.into());
+    }
+    let local = local_path(root, &r.local)?;
+    batch::directory(s, &r.remote).await?;
+    let mut tree = Tree::default();
+    let mut todo = r.names.clone();
+    while let Some(name) = todo.pop() {
+        let path = batch::child(&r.remote, &name);
+        let meta = s.symlink_metadata(&path).await.map_err(|_| FAILED)?;
+        if s.canonicalize(&path).await.map_err(|_| FAILED)? != path {
+            return Err(INVALID.into());
+        }
+        if meta.is_dir() {
+            tree.push(&name, true, std::io::empty())?;
+            for e in s.read_dir(&path).await.map_err(|_| FAILED)? {
+                let child = e.file_name();
+                if !filename(&child) || todo.len() + tree.entries.len() >= 1000 {
+                    return Err(INVALID.into());
+                }
+                todo.push(format!("{name}/{child}"));
+            }
+        } else if meta.is_regular() && meta.size.is_some_and(|v| v <= MAX - tree.size) {
+            let mut bytes = Vec::new();
+            s.open(&path)
+                .await
+                .map_err(|_| FAILED)?
+                .take(MAX - tree.size + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| FAILED)?;
+            let after = s.symlink_metadata(&path).await.map_err(|_| FAILED)?;
+            if !after.is_regular()
+                || Some(bytes.len() as u64) != meta.size
+                || after.size != meta.size
+                || after.mtime != meta.mtime
+            {
+                return Err(FAILED.into());
+            }
+            tree.push(&name, false, bytes.as_slice())?;
+        } else {
+            return Err(INVALID.into());
+        }
+    }
+    let dest = local.join(&r.name);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Value> {
+        use std::io::Write;
+        if local.canonicalize().map_err(|_| LOCAL)? != local {
+            return Err(LOCAL.into());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&local).map_err(|_| LOCAL)?;
+        let mut out = zip::ZipWriter::new(tmp.as_file_mut());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in tree.entries {
+            if let Some(bytes) = data {
+                out.start_file(name, opts).map_err(|_| LOCAL)?;
+                out.write_all(&bytes).map_err(|_| LOCAL)?
+            } else {
+                out.add_directory(name, opts).map_err(|_| LOCAL)?;
+            }
+        }
+        out.finish()
+            .map_err(|_| LOCAL)?
+            .sync_all()
+            .map_err(|_| LOCAL)?;
+        tmp.persist_noclobber(dest).map_err(|_| EXISTS)?;
+        Ok(json!({"bytes":tree.size}))
+    })
+    .await
+    .map_err(|_| LOCAL)?
+}

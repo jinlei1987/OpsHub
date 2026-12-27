@@ -57,7 +57,7 @@ impl Repository {
     pub fn records(&self) -> Result<Vec<Value>> {
         self.expire(now())?;
         let db = self.bin_db()?;
-        let mut stmt=db.prepare("SELECT id,connection_id,state,created_at,expires_at FROM dh_recycle WHERE deleted=0 ORDER BY created_at DESC").map_err(|_|FAIL)?;
+        let mut stmt=db.prepare("SELECT id,connection_id,state,created_at,expires_at FROM dh_recycle WHERE deleted=0 ORDER BY created_at DESC,rowid DESC").map_err(|_|FAIL)?;
         let rows=stmt.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"owner":r.get::<_,String>(1)?,"pending":r.get::<_,i64>(2)?==0,"created":r.get::<_,i64>(3)?,"expires":r.get::<_,i64>(4)?}))).map_err(|_|FAIL)?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(|_| FAIL.into())

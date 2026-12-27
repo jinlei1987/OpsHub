@@ -419,8 +419,12 @@ export function useGrid() {
     exported.value = 0;
     let stream = "",
       consumed = false;
-    const write = (action: string, text = "") =>
-      api<string>("csv_stream", { id: stream, action, text });
+    const excel = scope === "xlsx-all",
+      fullQuery = scope === "cursor" || (excel && !!t.cursor);
+    const write = (action: string, text = "", sheet?: unknown) =>
+      excel
+        ? api<string>("xlsx_stream", { action, id: stream, sheet })
+        : api<string>("csv_stream", { id: stream, action, text });
     try {
       let cols = visible.value,
         rows = (scope === "page" ? current.value : indices.value).map(
@@ -432,8 +436,54 @@ export function useGrid() {
           .slice(rectangle.value.top, rectangle.value.bottom + 1)
           .map((i) => r.rows[i]);
       }
-      const fullQuery = scope === "cursor";
-      if (fullQuery || (scope === "all" && remote.value)) {
+      if (scope === "xlsx") {
+        const sheets = (t.group ?? [r])
+          .filter((s) => s.columns.length)
+          .map((s) => {
+            const current = s === r,
+              ids = current ? cols : s.columns.map((_, i) => i);
+            return {
+              columns: ids.map((i) => s.columns[i]),
+              types: ids.map((i) => {
+                const type = s.columnTypes?.[i] ?? s.fields?.[i]?.base ?? "";
+                return numericTypes.test(type)
+                  ? "number"
+                  : /^(date|datetime|timestamp)\b/i.test(type)
+                    ? "date"
+                    : "text";
+              }),
+              rows: (current ? rows : s.rows).map((row) =>
+                ids.map((i) => row[i]),
+              ),
+            };
+          });
+        const ok = await new Promise<boolean>((resolve) =>
+          Modal.confirm({
+            title: "导出 Excel · " + sheets.length + " 张工作表",
+            content:
+              "仅导出已加载的数据。当前结果采用可见列和筛选，其余结果导出全部已加载列。" +
+              sheets
+                .map(
+                  (s, i) => "结果 " + (i + 1) + "（" + s.rows.length + " 行）",
+                )
+                .join("、"),
+            okText: "选择新文件",
+            onOk: () => resolve(true),
+            onCancel: () => resolve(false),
+          }),
+        );
+        if (
+          ok &&
+          !aborted &&
+          ws.tab === t &&
+          t.result === r &&
+          (await api<boolean>("export_xlsx", { sheets }))
+        )
+          message.success("Excel 已导出");
+        return;
+      }
+
+      if (fullQuery || ((excel || scope === "all") && remote.value)) {
         if (fullQuery) {
           if (t.running || !t.cursor) throw Error("请等待查询完成");
           t.streaming = true;
@@ -480,6 +530,7 @@ export function useGrid() {
             const ok = await new Promise<boolean>((resolve) =>
               Modal.confirm({
                 title:
+                  (excel ? "Excel · 每十万行分表 · " : "") +
                   (fullQuery ? "导出完整查询结果 · " : "导出全部匹配数据 · ") +
                   cols.length +
                   " 列",
@@ -512,11 +563,28 @@ export function useGrid() {
               }),
             );
             if (!ok || aborted) return;
-            stream = await write("begin");
+            stream = await write("begin", "", {
+              columns: cols.map((j) => r.columns[j]),
+              types: cols.map((j) => {
+                const type = r.columnTypes?.[j] ?? r.fields?.[j]?.base ?? "";
+                return numericTypes.test(type)
+                  ? "number"
+                  : /^(date|datetime|timestamp)\b/i.test(type)
+                    ? "date"
+                    : "text";
+              }),
+              rows: [],
+            });
             if (!stream) return;
           }
           if (aborted || ws.tab !== t || t.result !== r) return;
-          await write("append", lines.join("\r\n") + "\r\n");
+          if (excel)
+            await write("append", "", {
+              columns: [],
+              types: [],
+              rows: page.rows.map((row) => cols.map((j) => row[j])),
+            });
+          else await write("append", lines.join("\r\n") + "\r\n");
           exported.value += page.rows.length;
           if (!page.more) break;
         }
@@ -572,7 +640,7 @@ export function useGrid() {
     } catch (e) {
       message.error(String(e));
     } finally {
-      if (scope === "cursor") {
+      if (fullQuery) {
         t.streaming = false;
         if (consumed) ws.releaseCursor(t);
       }

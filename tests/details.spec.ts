@@ -136,14 +136,33 @@ test("MongoDB 投影、索引、脱敏文档树和分页", async ({ page }) => {
         invoke: async (cmd: string, args: any) => {
           if (cmd === "inventory")
             return { profiles: [{ id: "doc", profile }], drivers: ["mongo"] };
+          if (cmd === "database_admin") (window as any).indexChange = args;
+          if (cmd === "mongo_update") {
+            (window as any).docChange = args.change;
+            return;
+          }
           if (cmd !== "execute") return;
           if (args.action === "catalog")
             return { objects: ["items"], version: "dev" };
+          if (args.action === "mongo_inspect") {
+            const { mode, name } = JSON.parse(args.text);
+            if (name !== "items") throw Error("集合不一致");
+            return mode === "indexes"
+              ? {
+                  rows: [
+                    ["_id_", "_id", false, false],
+                    ["ttl", "expires", false, false],
+                    ["price_1", "price", false, true],
+                  ],
+                }
+              : { rows: [["size", 12]] };
+          }
           if (args.action === "mongo_indexes") return { indexes: ["price:-1"] };
           if (args.action === "mongo_page") {
             const q = JSON.parse(args.text);
             return {
               columns: ["_id", "文档"],
+              mongoIds: [null, '"editable"'],
               rows: [
                 [
                   String(q.skip),
@@ -152,6 +171,7 @@ test("MongoDB 投影、索引、脱敏文档树和分页", async ({ page }) => {
                     token: "private-test-value",
                   }),
                 ],
+                ["editable", '{"sku":"abc"}'],
               ],
               more: !q.skip,
               stable: true,
@@ -165,15 +185,61 @@ test("MongoDB 投影、索引、脱敏文档树和分页", async ({ page }) => {
   await page.goto("/");
   await page.getByTitle("文档隔离库", { exact: true }).click();
   await page.getByTitle("预览 items").click();
+  await page.getByText("MongoDB 工具", { exact: true }).click();
+  const tools = page.locator(".ant-drawer:visible");
+  await tools.getByPlaceholder("集合名称").fill("items");
+  await tools.getByText("索引", { exact: true }).click();
+  await tools.getByText("读取索引", { exact: true }).click();
+  const drop = tools.getByText("删除索引", { exact: true });
+  await expect(drop).toHaveCount(1);
+  await drop.click();
+  await expect(page.locator(".ant-modal:visible")).toContainText("price_1");
+  await page.locator(".ant-modal:visible .ant-btn-default").click();
+  await expect(page.locator(".ant-modal:visible")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => (window as any).indexChange),
+  ).toBeUndefined();
+  await tools.getByPlaceholder("普通索引名称").fill("sku_price");
+  await tools.getByPlaceholder("单字段路径").fill("sku");
+  await tools.getByText(/添加索引字段/).click();
+  await tools.getByPlaceholder("复合索引字段").fill("price");
+  await tools.getByLabel("唯一索引").check();
+  await expect(tools.getByLabel("TTL 索引")).toBeDisabled();
+  await tools.getByText("新建索引").click();
+  await expect(page.locator(".ant-modal:visible")).toContainText("sku_price");
+  await page.locator(".ant-modal:visible .ant-btn-default").click();
+  expect(
+    await page.evaluate(() => (window as any).indexChange),
+  ).toBeUndefined();
+  await tools.locator(".ant-drawer-close").click();
   await expect(page.locator(".grid")).not.toContainText("private-test-value");
+  await page.locator(".cell-value").last().dblclick();
+  await page.getByText("编辑文档", { exact: true }).click();
+  await page.getByLabel("文档 JSON").fill('{"sku":"def"}');
+  await page.getByText("预览差异").click();
+  await expect(page.locator(".ant-modal .ant-btn-primary")).toBeDisabled();
+  expect(await page.evaluate(() => (window as any).docChange)).toBeUndefined();
+  await page.getByPlaceholder("当前连接密码").fill("fixture");
+  await page.getByText("验证密码并提交").click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).docChange))
+    .toMatchObject({
+      operation: "replace",
+      collection: "items",
+      identity: '"editable"',
+      before: '{"sku":"abc"}',
+      after: '{"sku":"def"}',
+    });
+  await expect(page.locator(".ant-modal:visible")).toHaveCount(0);
   await page.getByText("投影与排序", { exact: true }).click();
-  await expect(page.locator(".ant-modal")).toContainText("price:-1");
-  await page.locator(".ant-modal textarea").first().fill('{"price":1}');
+  await expect(page.locator(".ant-modal:visible")).toContainText("price:-1");
+  await page.locator(".ant-modal:visible textarea").first().fill('{"price":1}');
   await page.getByText("应用并刷新").click();
   await page.getByTitle("下一页", { exact: true }).click();
   await expect(page.locator(".cell-value").first()).toHaveText("50");
-  await page.locator(".cell-value").last().dblclick();
-  await page.getByText("查看树形结构").click();
+  await page.locator(".cell-value").nth(1).dblclick();
+  await expect(page.getByText("编辑文档", { exact: true })).toBeDisabled();
+  await expect(page.locator(".detail summary").first()).toBeVisible();
   await expect(page.locator(".detail")).toContainText("price");
   await expect(page.locator(".detail")).not.toContainText("private-test-value");
 });
@@ -241,4 +307,18 @@ test("粘贴保留制表符、换行和引号，格式错误禁止部分生效",
   expect(resultCell("-12.5", "csv", true)).toBe('"-12.5"');
   expect(resultCell("-12.5", "csv", false)).toBe('"\'-12.5"');
   expect(atCursor("SELECT 'one;two'; SELECT 42;", 20)).toBe("SELECT 42");
+});
+
+test("单条查询自动刷新标出变化，改动 SQL 后停止", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator(".pages")).toContainText("共 96 行");
+  await enter(page, "SELECT random() AS n");
+  await page.locator(".play").click();
+  await expect(page.locator(".cell-value")).toHaveCount(1);
+  await page.getByLabel("自动刷新", { exact: true }).selectOption("3");
+  await expect(page.locator(".cell-value.changed")).toHaveCount(1, {
+    timeout: 7500,
+  });
+  await enter(page, "SELECT 123 AS n");
+  await expect(page.getByLabel("自动刷新", { exact: true })).toHaveCount(0);
 });

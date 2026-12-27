@@ -99,9 +99,23 @@ fn project_isolation() {
     let q = Uuid::new_v4().to_string();
     repo.save_project(&p, "one", true).unwrap();
     repo.save_project(&q, "two", true).unwrap();
+    repo.init_bin().unwrap();
+    let locker = project_keys::Locker::new(Repository(path.clone())).unwrap();
+    locker.seed_fixture("");
+    locker.seed_fixture(&p);
+    let move_one = |id: &str, target: &str| {
+        repo.move_group(
+            &locker,
+            id,
+            &repo.owner(id)?,
+            target,
+            vec![id.into()],
+            |_| Ok(()),
+        )
+    };
     for invalid in ["", "  ", "missing"] {
         assert!(repo.insert_project(&profile, None, invalid).is_err());
-        assert!(repo.link_database(&db, invalid).is_err());
+        assert!(move_one(&db, invalid).is_err());
         assert!(save(&links, &repo, host(invalid), Uuid::new_v4(), "", false).is_err());
         let docker = Asset {
             kind: "docker".into(),
@@ -124,7 +138,7 @@ fn project_isolation() {
         .execute("UPDATE dh_ops_project SET user_deleted=0 WHERE id=?1", [&q])
         .unwrap();
     assert_eq!(repo.list().unwrap().len(), 1);
-    repo.link_database(&db, &p).unwrap();
+    move_one(&db, &p).unwrap();
     let h = Uuid::new_v4();
     save(&links, &repo, host(&p), h, "", false).unwrap();
     let mut docker = Asset {
@@ -147,7 +161,7 @@ fn project_isolation() {
     assert_eq!(inv["assets"].as_array().unwrap().len(), 2);
     assert!(!inv.to_string().contains("keyRef"));
     let fresh = repo.insert_project(&profile, None, &q).unwrap();
-    assert!(repo.link_database(&fresh, "").is_err());
+    assert!(move_one(&fresh, "").is_err());
     assert!(repo.ops_inventory().unwrap()["links"]
         .as_array()
         .unwrap()
@@ -299,7 +313,57 @@ async fn ssh_fixture_credential_roundtrip() {
     let id = Uuid::new_v4();
     save(&links, &repo, a, id, &password, false).unwrap();
     let mut stored = repo.asset(&id.to_string(), "ssh").unwrap();
+    let vault = crate::vault::Vault::default();
+    let frame = crate::vault::Snapshot {
+        edit: None,
+        name: "ssh".into(),
+        value: b"isolated terminal sample".to_vec(),
+        ttl: 0,
+    };
+    let scope = super::tools::book_scope(&stored, true);
+    let cipher = vault.seal(&scope, &frame).unwrap();
+    assert_eq!(
+        vault.open(&scope, cipher.clone()).unwrap().value,
+        frame.value
+    );
+    assert!(vault
+        .open(&super::tools::book_scope(&stored, false), cipher.clone())
+        .is_err());
+    let mut different = stored.clone();
+    different.id = Uuid::new_v4().to_string();
+    assert!(vault
+        .open(&super::tools::book_scope(&different, true), cipher)
+        .is_err());
     let stored_project = stored.project.clone();
+    let mut child = stored.clone();
+    child.id.clear();
+    child.key_ref.clear();
+    child.ssh.as_mut().unwrap().jump = stored.id.clone();
+    let routed = managed::Links::default();
+    let auto = routed
+        .routed(&repo, &child, password.clone(), false)
+        .await
+        .unwrap()
+        .0;
+    assert!(!auto.is_closed());
+    let second = Uuid::new_v4();
+    save(&links, &repo, child.clone(), second, &password, false).unwrap();
+    let mut leaf = child.clone();
+    leaf.ssh.as_mut().unwrap().jump = second.to_string();
+    let through = routed
+        .routed(&repo, &leaf, password.clone(), false)
+        .await
+        .unwrap()
+        .0;
+    assert!(!through.is_closed());
+    leaf.id = stored.id.clone();
+    assert!(leaf.jumps(|id| repo.asset(id, "ssh")).is_err());
+    child.env = "prod".into();
+    assert!(routed
+        .routed(&repo, &child, password.clone(), false)
+        .await
+        .is_err());
+
     let key = stored.key_ref.clone();
     let mut wrong = stored.clone();
     wrong.user = "different".into();
@@ -345,5 +409,68 @@ async fn ssh_fixture_demo_project() {
     assert!(saved.project.is_empty() && saved.key_ref.is_empty());
     managed::prepare(&links, &repo, &mut saved, &password, false, None)
         .await
+        .unwrap();
+}
+
+#[test]
+fn jump_group_follows_project_and_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository(dir.path().join("fixture.sqlite"));
+    repo.init().unwrap();
+    repo.init_ops().unwrap();
+    let p = Uuid::new_v4().to_string();
+    repo.save_project(&p, "one", true).unwrap();
+    let locker = project_keys::Locker::new(Repository(repo.0.clone())).unwrap();
+    locker.seed_fixture("");
+    locker.seed_fixture(&p);
+    let links = managed::Links::default();
+    let mut a = host("builtin:demo");
+    a.ssh = Some(managed::Options {
+        mode: "password".into(),
+        fingerprint: "fixture".into(),
+        ..Default::default()
+    });
+    let hop = Uuid::new_v4();
+    let leaf = Uuid::new_v4();
+    let engine = Uuid::new_v4();
+    save(&links, &repo, a.clone(), hop, "", false).unwrap();
+    a.name = "leaf".into();
+    a.ssh.as_mut().unwrap().jump = hop.to_string();
+    a.env = "prod".into();
+    assert!(save(&links, &repo, a.clone(), leaf, "", false).is_err());
+    a.env = "dev".into();
+    save(&links, &repo, a, leaf, "", false).unwrap();
+    let docker = Asset {
+        kind: "docker".into(),
+        name: "engine".into(),
+        project: "builtin:demo".into(),
+        env: "dev".into(),
+        via: leaf.to_string(),
+        ..Default::default()
+    };
+    save(&links, &repo, docker, engine, "", false).unwrap();
+    assert!(repo
+        .move_group(
+            &locker,
+            &leaf.to_string(),
+            "",
+            &p,
+            vec![leaf.to_string(), engine.to_string()],
+            |_| Ok(())
+        )
+        .is_err());
+    repo.move_group(
+        &locker,
+        &engine.to_string(),
+        "",
+        &p,
+        vec![hop.to_string(), leaf.to_string(), engine.to_string()],
+        |_| Ok(()),
+    )
+    .unwrap();
+    let target = repo.asset(&leaf.to_string(), "ssh").unwrap();
+    assert_eq!(target.project, p);
+    target
+        .validate_jump(&repo.asset(&hop.to_string(), "ssh").unwrap())
         .unwrap();
 }

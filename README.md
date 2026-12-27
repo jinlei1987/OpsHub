@@ -4,7 +4,7 @@
 <h1 align="center">OpsHub</h1>
 <p align="center">按项目管理数据库、SSH 主机与 Docker 的桌面运维工作台</p>
 <p align="center">
-  <a href="#下载安装">下载正式版 v0.8.0</a> ·
+  <a href="#下载安装">下载正式版 v0.9.0</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="docs/guide.md">使用指南</a> ·
   <a href="docs/plan.md">开发计划</a> ·
@@ -14,26 +14,27 @@
 
 在一个项目里找到数据库、服务器和 Docker 引擎。先查容器日志，再打开 SSH 终端排查，切回查询页时，之前的结果还在。无需部署 OpsHub 服务端，打开内置「零售示例」即可离线试用。
 
-**首次升级到 v0.8.0**　请先退出旧版并[备份工作区](docs/guide.md#升级与回退)。新版本采用项目密码。若要沿用旧密码和加密副本，首次设置时勾选导入，也可以稍后从项目旁的锁图标导入。[查看正式版更新说明](docs/0.8.0.md)
+**[v0.9.0 正式版更新说明](docs/0.9.0.md)**　从项目概览查看故障时间线，检查主从复制、主机趋势和容器发布前后的变化。升级前请保存草稿、处理事务，退出旧版并[备份工作区](docs/guide.md#升级与回退)。
 
 | 入口 | 可以做什么 |
 | --- | --- |
 | 项目空间 | 按项目和环境分组，分别展开「数据库」「服务器」「Docker」，点目录右侧的加号添加资源 |
-| 数据库 | 多库切换、手动事务、表设计、数据对比、导入导出和 JDBC 备份恢复 |
+| 项目概览 | [资源巡检、站点与证书、发布对比和故障时间线](docs/guide.md#项目监控与故障时间线) |
+| 数据库 | 主从复制监控、结构追踪、多库切换、手动事务、表设计、数据对比、导入导出和 JDBC 备份恢复 |
 | SSH | 双击服务器新开终端，同项目最多四个窗格，支持 SFTP、Linux 监控与快捷命令 |
 | Docker | 容器详情、日志、资源趋势、Compose 服务更新、健康检查和发布记录 |
 | AI 中心 | 配置 OpenAI 兼容接口或 Ollama，测试服务并手动发送对话内容 |
 
 ## 下载安装
 
-以下安装包均为 **OpsHub v0.8.0**。安装包内含 Java 17，离线试用示例库无需安装 Java、Docker 或数据库服务。
+以下安装包均为 **OpsHub v0.9.0**。安装包内含 Java 17，离线试用示例库无需安装 Java、Docker 或数据库服务。
 
 | 平台 | 安装包 | 安装方法 |
 | --- | --- | --- |
-| macOS 13 及以上 · Apple Silicon | [下载 ARM64 DMG](https://github.com/jinlei1987/OpsHub/releases/download/v0.8.0/OpsHub-0.8.0-macOS-arm64.dmg) | 打开磁盘映像，将 OpsHub 拖到「应用程序」 |
-| Windows · x64 | [下载 x64 EXE](https://github.com/jinlei1987/OpsHub/releases/download/v0.8.0/OpsHub-0.8.0-Windows-x64-setup.exe) | 运行安装向导，缺少 WebView2 时需联网安装该组件 |
+| macOS 13 及以上 · Apple Silicon | [下载 ARM64 DMG](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-macOS-arm64.dmg) | 打开磁盘映像，将 OpsHub 拖到「应用程序」 |
+| Windows · x64 | [下载 x64 EXE](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-Windows-x64-setup.exe) | 运行安装向导，缺少 WebView2 时需联网安装该组件 |
 
-[发布说明与源码](https://github.com/jinlei1987/OpsHub/releases/tag/v0.8.0) · [下载 SHA-256 校验文件](https://github.com/jinlei1987/OpsHub/releases/download/v0.8.0/SHA256SUMS.txt)
+[发布说明与源码](https://github.com/jinlei1987/OpsHub/releases/tag/v0.9.0) · [下载 SHA-256 校验文件](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/SHA256SUMS.txt)
 
 Mac 版使用本地临时签名，未经 Apple 公证。Windows 安装包未签名。系统可能提示无法验证开发者或发布者，请核对下载来源和文件校验值。
 
@@ -81,7 +82,7 @@ Mac 版使用本地临时签名，未经 Apple 公证。Windows 安装包未签�
 | --- | --- | --- |
 | PostgreSQL | 已带 JDBC 驱动 | 查询、表数据编辑、表设计、数据传输 |
 | Redis | 直接连接 | 浏览键、查看 TTL、编辑字符串、受保护的单键删除和恢复 |
-| MongoDB | 直接连接 | 文档查询、投影、排序、查看索引 |
+| MongoDB | 直接连接 | 文档查询、投影、排序、索引管理 |
 | MySQL | 需导入 MySQL Connector/J | 查询、表数据编辑、表设计、数据传输 |
 | 达梦 DM8、人大金仓 KingbaseES V8 | 需导入对应 JDBC 驱动 | 对象浏览、受限只读查询 |
 | GBase 8a、8s、8c | 需导入对应 JDBC 驱动 | 8s 已验证驱动加载和地址格式，三个版本均待真库验证 |

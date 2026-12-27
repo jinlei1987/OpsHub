@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { shortcut } from "../api/client";
+import { useOps } from "../stores/ops";
+import { message } from "ant-design-vue";
+import { copyStatements, cellChanges } from "../api/grid-sql";
+import GridTools from "./grid-tools.vue";
+const gridTools = ref<InstanceType<typeof GridTools>>();
+import { desktop, shortcut } from "../api/client";
 import { computed, ref, watch } from "vue";
 import { Modal as AModal } from "ant-design-vue";
 import {
@@ -21,11 +26,15 @@ import { OBJECT_TYPES } from "./object-types";
 import { useWorkspace } from "../stores/workspace";
 import ContextMenu from "./ContextMenu.vue";
 import MongoOptions from "./MongoOptions.vue";
+import MongoDocument from "./mongo-document.vue";
+const mongoDocument = ref<InstanceType<typeof MongoDocument>>();
 import JsonTree from "../components/JsonTree.vue";
 import { mask } from "../api/privacy";
 const json = ref<unknown>(),
   tree = ref(false),
   mongo = computed(() => ws.current.profile.kind === "mongo");
+import RedisKeys from "./redis-keys.vue";
+const redisKeys = ref<InstanceType<typeof RedisKeys>>();
 import RedisValue from "./RedisValue.vue";
 const redisValue = ref<InstanceType<typeof RedisValue>>();
 import BatchEditor from "./BatchEditor.vue";
@@ -171,6 +180,14 @@ function keyboard(e: KeyboardEvent) {
       );
   }
 }
+function excelMenu(e: MouseEvent) {
+  if (mongo.value || (!remote.value && !ws.tab?.cursor))
+    return download("xlsx");
+  menu.value?.show(e, [
+    { label: "Excel · 已加载结果", run: () => download("xlsx") },
+    { label: "Excel · 全部匹配分表导出", run: () => download("xlsx-all") },
+  ]);
+}
 function exportMenu(e: MouseEvent) {
   if (!tablePage.value && !rectangle.value && !ws.tab?.cursor)
     return download("loaded");
@@ -237,6 +254,91 @@ const selectedRows = computed(() =>
     ? current.value.slice(rectangle.value.top, rectangle.value.bottom + 1)
     : [],
 );
+const hub = useOps(),
+  seconds = ref(0),
+  highlights = ref(new Set<string>());
+const eligible = computed(() => {
+  const t = ws.tab;
+  return (
+    !!t?.result &&
+    !t.manual &&
+    !t.group &&
+    !t.error &&
+    !t.outdated &&
+    !t.cursor &&
+    (ws.current.id === "demo" ||
+      ["mysql", "postgres"].includes(ws.current.profile.kind)) &&
+    (tablePage.value ||
+      (t.view === "query" &&
+        t.executedDoc === t.text &&
+        /^select\b/i.test(t.executed || "")))
+  );
+});
+watch(
+  [
+    () => ws.active,
+    () => ws.tab?.id,
+    () => ws.tab?.executed,
+    eligible,
+    () => hub.page,
+  ],
+  () => {
+    seconds.value = 0;
+    highlights.value.clear();
+  },
+);
+watch(seconds, (s, _, cleanup) => {
+  if (!s) return;
+  let stopped = false;
+  const timer = setInterval(async () => {
+    const t = ws.tab,
+      prev = t?.result;
+    if (
+      stopped ||
+      !t ||
+      !prev ||
+      !eligible.value ||
+      t.running ||
+      t.streaming ||
+      hub.page ||
+      document.hidden ||
+      ws.pendingModal ||
+      document.querySelector(
+        ".ant-modal-wrap:not([style*='display: none']),.ant-drawer-open",
+      ) ||
+      (!document.querySelector(".db-space .cell-value")?.getClientRects()
+        .length &&
+        prev.rows.length)
+    )
+      return;
+    await ws.refresh(true);
+    if (!stopped && t === ws.tab && t.result && t.result !== prev)
+      highlights.value = cellChanges(prev, t.result);
+  }, s * 1000);
+  cleanup(() => {
+    stopped = true;
+    clearInterval(timer);
+  });
+});
+function copySql(kind: string, j: number) {
+  const r = result.value;
+  if (!r || !object.value) return;
+  try {
+    void copyText(
+      copyStatements(
+        r,
+        object.value,
+        ws.current.profile.kind,
+        selectedRows.value,
+        rectangle.value?.cols || [],
+        kind,
+        j,
+      ),
+    );
+  } catch (e) {
+    message.warning(String(e));
+  }
+}
 function rowAction(mode: "copy" | "deleteRows") {
   const ids = selectedRows.value;
   if (ids.length) batch.value?.show(mode, ids[0], undefined, ids);
@@ -289,6 +391,13 @@ function cellMenu(e: MouseEvent, i: number, j: number) {
     { label: "查看完整内容", run: () => inspect(columns.value[j], row[j]) },
     { label: "选中整行", run: () => entire(index) },
     { label: "复制选区（含表头）", run: () => selection("headers") },
+    ...(tablePage.value &&
+    ["mysql", "postgres"].includes(ws.current.profile.kind)
+      ? ["UPDATE", "DELETE", "WHERE IN"].map((kind) => ({
+          label: "复制为 " + kind,
+          run: () => copySql(kind, j),
+        }))
+      : []),
     { label: "复制为 JSON", run: () => selection("json") },
     {
       label: "复制为 INSERT",
@@ -297,6 +406,14 @@ function cellMenu(e: MouseEvent, i: number, j: number) {
     },
     ...(remote.value && !mongo.value
       ? [
+          {
+            label: "查看关联记录",
+            run: () => gridTools.value?.follow(i, j),
+          },
+          {
+            label: "查看引用此行的子表记录",
+            run: () => gridTools.value?.follow(i, j, true),
+          },
           {
             label: "按此值筛选",
             run: () =>
@@ -426,7 +543,11 @@ function copy() {
       </template>
       <div class="spacer" />
       <template v-if="tablePage || ws.pane === 'result'">
-        <MongoOptions v-if="mongo" :key="ws.active" /><button
+        <RedisKeys v-if="ws.current.profile.kind === 'redis'" ref="redisKeys" />
+        <MongoOptions v-if="mongo" :key="ws.active" /><MongoDocument
+          v-if="mongo"
+          ref="mongoDocument"
+        /><button
           v-else-if="remote"
           :title="
             ws.tab.fieldFilter
@@ -446,6 +567,19 @@ function copy() {
         >
           定位
         </button>
+        <GridTools
+          v-if="tablePage && remote && !mongo && result"
+          ref="gridTools"
+          :key="ws.active"
+          :layout="layout"
+          @apply="
+            (v) => {
+              Object.assign(layout, v);
+              save();
+              jump(1);
+            }
+          "
+        />
         <button v-if="layout.hidden.length" @click="setColumn(0, 'reset')">
           恢复列
         </button>
@@ -464,6 +598,17 @@ function copy() {
         >
           <MessageSquareText />
         </button>
+        <select
+          v-if="eligible || seconds"
+          v-model.number="seconds"
+          aria-label="自动刷新"
+          title="仅刷新已执行的单批只读结果，切换标签后停止"
+        >
+          <option :value="0">手动刷新</option>
+          <option v-for="s in [3, 5, 10, 30]" :key="s" :value="s">
+            {{ s }} 秒
+          </option>
+        </select>
         <button
           v-if="!ws.tab.group"
           :title="tablePage ? '刷新数据' : '重新执行'"
@@ -473,6 +618,14 @@ function copy() {
           <RefreshCw /></button
         ><button :disabled="!result" title="复制结果" @click="copy">
           <Copy />
+        </button>
+        <button
+          v-if="desktop && !exporting"
+          :disabled="!result"
+          title="导出 Excel"
+          @click="excelMenu"
+        >
+          XLSX
         </button>
         <button
           v-if="!exporting"
@@ -529,9 +682,11 @@ function copy() {
       }}{{
         ws.tab?.cursor
           ? " 可继续加载或完整导出。"
-          : result?.more
-            ? " 已达到预览上限，请缩小查询范围。"
-            : ""
+          : result?.redisCursor
+            ? " 尚未扫描完，可继续扫描。"
+            : result?.more
+              ? " 已达到预览上限，请缩小查询范围。"
+              : ""
       }}
     </div>
     <div v-else-if="!result && tablePage" class="empty">
@@ -619,7 +774,10 @@ function copy() {
             <template #default="{ row }">
               <div
                 class="cell-value"
-                :class="{ picked: picked(row.display, j) }"
+                :class="{
+                  picked: picked(row.display, j),
+                  changed: seconds && highlights.has(row.sourceIndex + '/' + j),
+                }"
                 @mousedown="begin($event, row.display, j)"
                 @mouseenter="extend(row.display, j)"
                 @contextmenu.stop.prevent="cellMenu($event, row.sourceIndex, j)"
@@ -627,7 +785,7 @@ function copy() {
                   ws.current.profile.kind === 'redis'
                     ? redisValue?.show(row.c0)
                     : ws.current.profile.kind === 'mongo'
-                      ? inspect('文档', row.c1)
+                      ? mongoDocument?.show(row.c0, row.c1, row.sourceIndex)
                       : editor?.editCell(row.sourceIndex, j)
                 "
               >
@@ -653,11 +811,12 @@ function copy() {
           <vxe-column
             v-if="ws.current.profile.kind === 'redis'"
             title="操作"
-            width="165"
+            width="210"
             align="center"
           >
             <template #default="{ row }"
-              ><button @click="redisValue?.show(row.c0)">详情</button>
+              ><button @click="redisValue?.show(row.c0)">详情</button
+              ><button @click="redisKeys?.show(row.c0)">管理键</button>
               <button class="failure" @click="ws.requestDelete(row.c0)">
                 <Trash2 />删除
               </button></template
@@ -685,7 +844,9 @@ function copy() {
                 indices.length +
                 " 行"
           }}{{
-            !remote && result.more && !ws.tab?.cursor ? "（预览截断）" : ""
+            !remote && result.more && !ws.tab?.cursor && !result.redisCursor
+              ? "（预览截断）"
+              : ""
           }}</span
         >
         <button
@@ -694,6 +855,16 @@ function copy() {
           @click="ws.loadMore(ws.tab)"
         >
           {{ ws.canLoad(ws.tab) ? "继续加载" : "预览已满，请完整导出" }}
+        </button>
+        <small v-if="result.skipped"
+          >跳过 {{ result.skipped }} 个无法显示的键</small
+        >
+        <button
+          v-if="result.redisCursor"
+          :disabled="ws.busy(ws.tab.id)"
+          @click="ws.scanRedis(ws.tab.id, ws.tab)"
+        >
+          {{ ws.busy(ws.tab.id) ? "扫描中…" : "继续扫描" }}
         </button>
         <button v-if="remote && !mongo" @click="jump(page, true)">统计</button>
         <span v-if="remote && !result.stable" class="failure"
@@ -927,5 +1098,17 @@ function copy() {
 }
 .resultbar button[aria-pressed="true"] {
   color: var(--accent);
+}
+</style>
+
+<style scoped>
+.cell-value.changed {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+  box-shadow: inset 0 -2px var(--accent);
+}
+select[aria-label="自动刷新"] {
+  background: var(--bg);
+  color: var(--secondary);
+  border: 0;
 }
 </style>

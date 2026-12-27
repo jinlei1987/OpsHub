@@ -58,9 +58,16 @@ test.beforeEach(async ({ page }) => {
               drivers: [],
               ops: { projects, assets, links },
             });
+          if (cmd === "project_status")
+            return { configured: true, unlocked: true };
+          if (cmd === "resource_health") {
+            calls.push({ cmd, ...args });
+            if (args.id === "d") throw "检测超时";
+            return 43;
+          }
           if (cmd === "project_save") {
             projects.push({ id: "new", name: args.name });
-            return "new";
+            return { id: "new", recovery: "OH1-fixture" };
           }
           if (cmd === "project_link") {
             links.push([args.connection, args.project]);
@@ -78,6 +85,30 @@ test.beforeEach(async ({ page }) => {
           }
           if (cmd === "docker_request") {
             calls.push({ cmd, ...args });
+            if (args.action === "fileChanges")
+              return { rows: [["新增", "/srv/example.log"]] };
+            if (args.action === "healthHistory")
+              return {
+                rows: [
+                  [
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:02Z",
+                    "1",
+                    "timeout",
+                  ],
+                ],
+              };
+            if (
+              args.action === "logs" &&
+              args.options?.until?.endsWith(".000000000Z")
+            )
+              return { logs: "2026-01-01T11:00:01Z ERROR previous-range" };
+            if (args.action === "processes")
+              return {
+                rows: [["1", "0", "root", "5", "1", "123", "demo-worker"]],
+              };
+            if (args.action === "logs" && args.options?.until)
+              return { logs: "2026-01-01T12:00:01Z ERROR test-range" };
             if (args.action === "list")
               return {
                 containers: [
@@ -121,6 +152,9 @@ test("旧库归入演示项目，项目切换与新增资源", async ({ page }) 
   await page.getByLabel("项目密码", { exact: true }).fill("fixture-project");
   await page.getByLabel("确认项目密码").fill("fixture-project");
   await page.locator(".ant-modal .ant-btn-primary").click();
+  await expect(page.getByText("保存恢复密钥 · 新的项目")).toBeVisible();
+  await page.getByText("我已单独保存恢复密钥").click();
+  await page.getByRole("button", { name: /完\s*成/ }).click();
   await expect(page.locator(".ops-board:visible")).toContainText("新的项目");
   await expect(page.locator(".tree")).not.toContainText("示例订单库");
   await page
@@ -611,6 +645,8 @@ test("Docker 连接、重试、详情、日志和启停反馈只跟随对应请�
   await btn("最近 200 行日志").click();
   await expect(tab.getByRole("status")).toContainText("正在读取最近");
   await answer({ logs: "line\n".repeat(170) + "token=hidden\nReady" });
+  // 这条用例核对手动请求的顺序，避免日志轮询插入额外的请求。
+  await btn("暂停追踪").click();
   const log = tab.locator("pre");
   await expect(log).not.toContainText("hidden");
   await expect
@@ -670,6 +706,8 @@ test("Docker 资源、暂停日志、二次确认与批量部分失败", async (
                 ? "\n2026-01-01T00:00:01.000000001Z ERROR token=hidden"
                 : ""),
           };
+        case "layers":
+          return { rows: [["sha256:sample", "891 kB", "today"]] };
         case "images":
           return {
             rows: [["demo", "latest", "1 MB", "today", "sha256:sample"]],
@@ -724,6 +762,20 @@ test("Docker 资源、暂停日志、二次确认与批量部分失败", async (
   await page.locator(".ant-modal-confirm .ant-btn-default").click();
   expect(await calls()).not.toContain("write");
   await click("镜像");
+  await click("分层");
+  await expect(page.locator(".layers")).toContainText("891 kB");
+  await page
+    .getByRole("dialog", { name: /镜像分层/ })
+    .locator(".ant-modal-close")
+    .click();
+  await expect(page.locator(".layers")).not.toBeVisible();
+  await click("跨机传输");
+  const choose = page.getByRole("dialog", { name: "传输到其他引擎" });
+  await expect(choose).toContainText("请先添加另一台 Docker 引擎");
+  await expect(choose.getByText("预览传输").locator("..")).toBeDisabled();
+  await choose.locator(".ant-modal-close").click();
+  await expect(choose).not.toBeVisible();
+  expect(await calls()).not.toContain("relayImage");
   await click("删除");
   await page.getByRole("button", { name: "继续确认" }).click();
   await expect.poll(calls).toContain("removeImage");
@@ -731,6 +783,12 @@ test("Docker 资源、暂停日志、二次确认与批量部分失败", async (
   await click("关联容器");
   await expect(tab).toContainText("192.0.2.2");
   await click("存储卷");
+  await click("备份卷");
+  await expect(page.locator(".ant-modal-confirm")).toContainText(
+    "fixture-volume",
+  );
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  expect(await calls()).not.toContain("volumeBackup");
   await click("关联容器");
   await expect(tab).toContainText("/data");
   await click("Compose");
@@ -789,6 +847,18 @@ test("Docker 编辑器按原文读写配置，确认框不带文件内容或环�
           };
         case "files":
           return { rows: [["file", "config.yaml"]] };
+        case "deployPlan":
+          return {
+            revision: "fixture",
+            services: ["app", "worker"].map((name) => ({
+              name,
+              image: "example:2",
+              ports: [],
+              deps: [],
+              mounts: 0,
+              allowed: true,
+            })),
+          };
         case "projects":
           return { rows: [["demo", "running", "/demo/compose.yaml"]] };
         case "read":
@@ -853,9 +923,17 @@ test("Docker 编辑器按原文读写配置，确认框不带文件内容或环�
     path: "/demo/compose.yaml",
     revision: "projectRead",
   });
+  await click("解析服务");
+  await expect(tab.getByRole("button", { name: "预览部署" })).toBeDisabled();
+  await tab
+    .locator(".deploy-services label")
+    .filter({ hasText: "worker" })
+    .click();
   await click("预览部署");
   await proceed();
   expect(await submission("deploy")).toMatchObject({
+    services: ["worker"],
+    revision: "fixture",
     name: "demo",
     text: changed,
   });
@@ -1390,4 +1468,738 @@ test("Docker 项目拓扑、只读差异、诊断、历史采样、日志中心�
   expect(await page.evaluate(() => (window as any).calls)).not.toContain(
     "composeRollback",
   );
+});
+
+test("Docker 空间分类、镜像引用和搜索仅触发读取", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      invoke = ipc.invoke;
+    w.diskCalls = [];
+    ipc.invoke = async (cmd: string, args: any) => {
+      if (cmd === "docker_request" && args.action !== "list") {
+        w.diskCalls.push(args.action);
+        if (args.action === "cleanImage") {
+          w.cleaned = args.options;
+          return {};
+        }
+        if (args.action === "pruneCache") return { cancelled: true };
+        if (args.action === "diskSummary")
+          return {
+            rows: [
+              ["Images", "2", "1", "500MB", "50MB (10%)"],
+              ["Local Volumes", "2", "1", "95MB", "10MB"],
+            ],
+          };
+        if (args.action === "diskImages")
+          return {
+            rows: [
+              ["demo", "old", "0", "50MB", "10MB", "sha256:" + "a".repeat(64)],
+              [
+                "demo",
+                "current",
+                "1",
+                "440MB",
+                "10MB",
+                "sha256:" + "b".repeat(64),
+              ],
+            ],
+          };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  const tab = page.locator(".op-session:visible");
+  await tab.getByText("加载容器", { exact: true }).click();
+  await tab.getByText("空间分析", { exact: true }).click();
+  const panel = tab.getByLabel("Docker 空间分析");
+  await expect(panel).toContainText("50MB (10%)");
+  await expect(panel).toContainText("demo:old");
+  await expect(panel).not.toContainText("demo:current");
+  await panel.locator("tbody .ant-checkbox-wrapper").first().click();
+  await panel.getByText(/预览清理/).click();
+  await expect(page.locator(".ant-modal")).toContainText("demo:old");
+  await page.locator(".ant-modal-close").click();
+  await panel.getByText("仅未引用").click();
+  await expect(
+    panel.locator("tbody input[type=checkbox]").last(),
+  ).toBeDisabled();
+  await expect(panel).toContainText("demo:current");
+  await panel.getByPlaceholder("筛选镜像、标签或 ID").fill("current");
+  await expect(panel).not.toContainText("demo:old");
+  expect(await page.evaluate(() => (window as any).diskCalls)).toEqual([
+    "diskSummary",
+    "diskImages",
+  ]);
+  await panel.getByPlaceholder("筛选镜像、标签或 ID").clear();
+  await panel.getByText(/预览清理/).click();
+  await page.getByText("继续确认").click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).cleaned))
+    .toEqual({ image: "demo:old", revision: "sha256:" + "a".repeat(64) });
+  await panel.getByText("清理构建缓存").click();
+  await expect(page.locator(".ant-modal:visible")).toContainText("不可撤销");
+  await page.getByText("继续确认").click();
+  await expect(panel).toContainText("已取消");
+});
+test("镜像仓库标签逐页读取并去重，无自动登录或推送", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      invoke = ipc.invoke;
+    w.registryCalls = [];
+    ipc.invoke = async (cmd: string, args: any) => {
+      if (cmd === "docker_request" && args.action !== "list") {
+        w.registryCalls.push(args.action);
+        if (args.action === "registryTags")
+          return args.options.since
+            ? { tags: ["v2", "v3"], more: false }
+            : { tags: ["v1", "v2"], more: true };
+        if (args.action === "images")
+          return {
+            rows: [["demo", "v1", "2MB", "now", "sha256:" + "b".repeat(64)]],
+          };
+        if (args.action === "registryLogin") return {};
+        if (args.action === "registryPush") {
+          w.pushTarget = args.options;
+          return { digest: "ok" };
+        }
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  const tab = page.locator(".op-session:visible");
+  await tab.getByText("加载容器", { exact: true }).click();
+  await tab.getByText("镜像仓库", { exact: true }).click();
+  await tab
+    .getByPlaceholder("仓库主机", { exact: false })
+    .fill("registry.invalid");
+  await tab.getByPlaceholder("镜像路径", { exact: false }).fill("demo/api");
+  await tab.getByText("读取标签", { exact: true }).click();
+  await tab.getByText("继续加载标签").click();
+  await expect(tab.locator(".tags button")).toHaveCount(3);
+  expect(await page.evaluate(() => (window as any).registryCalls)).toEqual([
+    "images",
+    "registryTags",
+    "registryTags",
+  ]);
+  await tab.getByPlaceholder("仓库账号").fill("fixture");
+  await tab.getByPlaceholder("仓库密码或访问令牌").fill("local-fixture");
+  await tab.getByText("验证并保存", { exact: true }).click();
+  await expect(page.locator(".ant-modal-confirm")).not.toContainText(
+    "local-fixture",
+  );
+  await page.getByText("继续确认").click();
+  await expect(tab.getByPlaceholder("仓库密码或访问令牌")).toHaveValue("");
+  await tab.getByLabel("镜像仓库").locator(".ant-select-selector").click();
+  await page
+    .locator(".ant-select-item-option")
+    .filter({ hasText: "demo:v1" })
+    .click();
+  await tab.getByPlaceholder("目标标签").fill("next");
+  await tab.getByText("预览推送").click();
+  expect(await page.evaluate(() => (window as any).pushTarget)).toBeUndefined();
+  await page.getByText("继续确认").click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).pushTarget))
+    .toEqual({
+      name: "registry.invalid",
+      image: "demo/api",
+      tag: "next",
+      path: "demo:v1",
+      authenticated: true,
+      revision: "sha256:" + "b".repeat(64),
+    });
+});
+test("项目概览按环境检测连接，不自动探测，切换后清除旧结果", async ({
+  page,
+}) => {
+  const board = page.locator(".ops-board");
+  await page.getByTitle("返回项目概览").click();
+  await expect(board).toContainText("示例订单库");
+  const probes = () =>
+    page.evaluate(() =>
+      (window as any).calls.filter((c: any) => c.cmd === "resource_health"),
+    );
+  expect(await probes()).toHaveLength(0);
+  await board.getByText("检测连接", { exact: true }).click();
+  await expect(board).toContainText("正常 · 43 ms");
+  expect(await probes()).toEqual([
+    {
+      cmd: "resource_health",
+      project: "",
+      kind: "database",
+      env: "dev",
+      id: "db",
+    },
+  ]);
+  await page.getByLabel("当前项目").selectOption("project");
+  await expect(board).not.toContainText("43 ms");
+  await board.getByRole("button", { name: "测试环境", exact: true }).click();
+  await board.getByText("检测连接", { exact: true }).click();
+  await expect(board).toContainText("正常 · 43 ms");
+  expect((await probes()).map((c: any) => c.id)).toEqual(["db", "s"]);
+  await board.getByRole("button", { name: "全部", exact: true }).click();
+  await board.getByText("检测连接", { exact: true }).click();
+  await expect(board).toContainText("本次正常 1 · 异常 1");
+  await expect(board.getByTitle(/检测超时/)).toBeVisible();
+});
+test("审计中心隔离项目并按操作代码翻页", async ({ page }) => {
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__,
+      orig = ipc.invoke;
+    ipc.invoke = (cmd: string, a: any) => {
+      if (cmd !== "audit_history") return orig(cmd, a);
+      if (a.project !== "project" || a.system) throw "项目错误";
+      return {
+        rows: [
+          {
+            target: "s",
+            action: a.term || (a.page ? "ssh_command" : "ssh_connect"),
+            success: a.page === 0,
+            time: 1,
+          },
+        ],
+        more: a.page === 0,
+      };
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.getByTitle("返回项目概览").click();
+  await page.locator(".board-actions").getByText("操作审计").click();
+  const modal = page.getByRole("dialog");
+  await expect(modal).toContainText("应用主机");
+  await modal.getByText("下一页").click();
+  await expect(modal).toContainText("执行命令");
+  await modal.getByPlaceholder("操作代码或目标 ID").fill("resource_health");
+  await modal.getByText("查询", { exact: true }).click();
+  await expect(modal).toContainText("检测连接");
+  await expect(modal.getByText("上一页")).toBeDisabled();
+});
+test("服务器和 Docker 均可从右键分组，搜索包含组名", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  for (const [name, group] of [
+    ["应用主机", "应用集群"],
+    ["本机引擎", "测试引擎组"],
+  ]) {
+    const asset = page.locator(".resource-node").filter({ hasText: name });
+    await asset.click({ button: "right" });
+    await page.getByText("分组与颜色", { exact: true }).click();
+    await page.getByPlaceholder(/输入分组名/).fill(group);
+    await page.locator(".ant-modal:visible .ant-btn-primary").click();
+    await page.locator(".custom-folder").filter({ hasText: group }).click();
+    await expect(asset).toBeHidden();
+    const search = page.getByLabel("搜索连接或对象");
+    await search.fill(group);
+    await expect(asset).toBeVisible();
+    await search.clear();
+  }
+});
+test("自动巡检仅检测授权勾选的连接，停止清空状态", async ({ page }) => {
+  await page.getByTitle("返回项目概览").click();
+  await page.getByRole("button", { name: /自动巡检/ }).click();
+  const dialog = page.getByRole("dialog");
+  if (await dialog.getByText("解锁项目").isVisible())
+    await dialog.getByText("解锁项目").click();
+  const row = dialog.locator("label").filter({ hasText: "示例订单库" });
+  await row.locator("input").check();
+  await expect(row).toContainText("正常");
+  const logs = await page.evaluate(() =>
+    (window as any).calls.filter((v: any) => v.cmd === "resource_health"),
+  );
+  expect(logs.map((r: any) => r.id)).toEqual(["db"]);
+  await dialog.getByText("停止全部").click();
+  await expect(row.locator("input")).not.toBeChecked();
+  await expect(row).not.toContainText("正常");
+});
+test("Docker 已发布 TCP 端口复核后预填连接，不保存不登录", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.evaluate(() => {
+    const ipc = (window as any).__TAURI_INTERNALS__,
+      original = ipc.invoke;
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "docker_request" && a.action === "details")
+        return {
+          ports: [
+            {
+              host: "0.0.0.0",
+              port: "16379",
+              target: "6379/tcp",
+              mode: "published",
+            },
+            {
+              host: "0.0.0.0",
+              port: "123",
+              target: "123/udp",
+              mode: "published",
+            },
+          ],
+          networks: [],
+          mounts: [],
+        };
+      return original(cmd, a);
+    };
+  });
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  const tab = page.locator(".op-session:visible");
+  await tab.getByText("加载容器", { exact: true }).click();
+  await tab.getByText("容器详情", { exact: true }).click();
+  const add = tab.getByText("添加连接", { exact: true });
+  await expect(add).toHaveCount(1);
+  await add.click();
+  await expect(page.getByRole("dialog")).toContainText("新建连接");
+  await expect(
+    page
+      .getByRole("dialog")
+      .locator("input")
+      .filter({ visible: true })
+      .evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value)),
+  ).resolves.toContain("16379");
+});
+test("独立配置预览、实时事件和镜像检查不自动写入", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      old = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      if (cmd !== "docker_request") return old(cmd, args);
+      w.calls.push({ cmd, ...args });
+      switch (args.action) {
+        case "list":
+          return {
+            containers: [
+              {
+                id: "b".repeat(64),
+                name: "standalone",
+                state: "running",
+                status: "Up",
+                image: "example.invalid/app:v1",
+                compose: "",
+              },
+            ],
+          };
+        case "configRead":
+          return {
+            keys: ["API_KEY"],
+            mounts: [],
+            ports: [["127.0.0.1", 8100, 80, "tcp"]],
+            base: "a",
+            restart: "no",
+          };
+        case "networks":
+          return { rows: [["private", "bridge", "local", "net"]] };
+        case "stats":
+          return { CPUPerc: "9.5%", MemUsage: "48 MiB / 256 MiB" };
+        case "networkPlan":
+          return { revision: "t", text: "测试" };
+        case "clonePreview":
+        case "configPreview":
+          return {
+            revision: "b",
+            keys: [],
+            modes: {},
+            current: { restart: "no", ports: [] },
+            next: { restart: "always", ports: [] },
+          };
+        case "eventWindow":
+          return [["1750000000000000000", "b".repeat(64), "die", "standalone"]];
+        case "checkImage":
+          return { changed: true, local: "a", remote: "b" };
+      }
+      return old(cmd, args);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("编辑配置", { exact: true }).click();
+  await page
+    .locator(".ant-modal fieldset select")
+    .first()
+    .selectOption("always");
+  await page.getByText("预览变更", { exact: true }).click();
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  await page.locator(".ant-modal fieldset").waitFor();
+  await page.locator(".ant-modal:has(fieldset) .ant-modal-close").click();
+  await page.getByText("克隆容器", { exact: true }).click();
+  await page.getByLabel("副本名称").fill("copy-app");
+  await page.getByText("查看当前用量", { exact: true }).click();
+  await expect(page.locator(".ant-modal:visible")).toContainText(
+    "48 MiB / 256 MiB",
+  );
+  await page.getByLabel("主机端口").fill("9100");
+  await page.getByLabel("CPU 核").fill("1.5");
+  await page.getByText("预览变更", { exact: true }).click();
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  await page.locator(".ant-modal:has(fieldset) .ant-modal-close").click();
+  await page.getByRole("button", { name: "网络", exact: true }).click();
+  await page.getByPlaceholder("自定义 bridge 网络名称").fill("test-network");
+  await page.getByText("预览网络变更").click();
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  const actions = await page.evaluate(() =>
+    (window as any).calls.map((c: any) => c.action),
+  );
+  expect(actions).toContain("clonePreview");
+  expect(actions).not.toContain("cloneApply");
+  expect(actions).toContain("networkPlan");
+  expect(actions).not.toContain("networkApply");
+  await page.getByText("事件与更新", { exact: true }).click();
+  await expect(page.locator(".watch-panel")).toContainText("退出");
+  await page.getByText("镜像更新检查", { exact: true }).click();
+  await page.locator(".watch-panel").getByText("检查", { exact: true }).click();
+  await page.getByText("继续确认").click();
+  await expect(page.locator(".watch-panel")).toContainText("有新版本");
+  expect(
+    await page.evaluate(() => (window as any).calls.map((c: any) => c.action)),
+  ).not.toContain("configApply");
+});
+
+test("容器进程、暂停取消和历史日志区间", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("文件变更", { exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("/srv/example.log");
+  await page.getByRole("dialog").locator(".ant-modal-close").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByText("健康检查记录", { exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("2000 ms");
+  await page.getByRole("dialog").locator(".ant-modal-close").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByText("容器进程", { exact: true }).click();
+  await expect(page.locator(".process-table")).toContainText("demo-worker");
+  await page.getByRole("dialog").locator(".ant-modal-close").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByText("暂停容器", { exact: true }).click();
+  await expect(page.locator(".ant-modal-confirm")).toContainText("demo-api");
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  await page.getByText("日志中心", { exact: true }).first().click();
+  const range = page.locator(".range input");
+  await range.first().fill("2026-01-01T00:00");
+  await range.last().fill("2026-01-02T00:00");
+  await page.getByText("查询历史", { exact: true }).click();
+  await expect(page.locator(".container-detail pre")).toContainText(
+    "test-range",
+  );
+  await page.getByText("更早一页", { exact: true }).click();
+  await expect(page.locator(".container-detail pre")).toContainText(
+    "previous-range",
+  );
+  await page.getByText("较新一页", { exact: true }).click();
+  await expect(page.locator(".container-detail pre")).toContainText(
+    "test-range",
+  );
+});
+
+test("项目运维概览仅汇总启用的引擎", async ({ page }) => {
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.getByTitle("返回项目概览").click();
+  const card = page
+    .locator(".overview .metrics>div")
+    .filter({ hasText: "运行中容器" });
+  await expect(card).toContainText("0 / 1 引擎已采样");
+  await page.getByRole("button", { name: /自动巡检/ }).click();
+  const dialog = page.getByRole("dialog");
+  if (await dialog.getByText("解锁项目").isVisible())
+    await dialog.getByText("解锁项目").click();
+  await dialog
+    .locator("label")
+    .filter({ hasText: "本机引擎" })
+    .locator("input")
+    .check();
+  await expect(card).toContainText("1 / 1 引擎已采样");
+  await dialog.getByText("停止全部").click();
+  await expect(card).toContainText("0 / 1 引擎已采样");
+});
+
+test("Docker 告警显式开启，卷下载取消不写入，模板排除变量", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      invoke = w.__TAURI_INTERNALS__.invoke;
+    w.__TAURI_INTERNALS__.invoke = (cmd: string, a: any) => {
+      if (cmd === "docker_request") {
+        if (a.action === "list")
+          return {
+            containers: [
+              {
+                name: "fixture",
+                id: "a".repeat(64),
+                state: "running",
+                image: "test:1",
+                status: "up",
+                compose: "",
+              },
+            ],
+          };
+        if (a.action === "eventWindow")
+          return [["1", "a".repeat(64), "oom", "fixture"]];
+        if (a.action === "usageSnapshot")
+          return [["a".repeat(64), "92%", "34%"]];
+        if (a.action === "volumes")
+          return { rows: [["data", "local", "1 MB", "0"]] };
+      }
+      return invoke(cmd, a);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("配置对比与告警", { exact: true }).click();
+  const modal = page.locator(".ant-modal");
+  await page.context().grantPermissions(["notifications"]);
+  await modal.getByText("授权桌面通知").click();
+  await expect(modal).toContainText("关闭桌面通知");
+  await modal.getByText("启用告警").click();
+  await expect(modal).toContainText("关闭桌面通知");
+  await expect(modal).toContainText("OOM、CPU 超限");
+  await modal.locator(".ant-modal-close").click();
+  await page.getByText("存储卷", { exact: true }).click();
+  await page.getByText("下载", { exact: true }).click();
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  expect(
+    await page.evaluate(() =>
+      (window as any).calls.some((a: any) => a.action === "volumeExport"),
+    ),
+  ).toBeFalsy();
+  await page.getByText("新建容器", { exact: true }).first().click();
+  const cfg = page.locator(".dk-config");
+  await cfg.getByPlaceholder("web", { exact: true }).fill("app");
+  await cfg.getByPlaceholder("nginx:alpine").fill("app:1");
+  await cfg.locator("textarea").last().fill("LABEL=dummy-value");
+  await cfg.getByText("保存为模板").click();
+  const preset = await page.evaluate(() =>
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith("container-templates"))
+      .map((k) => localStorage[k])
+      .join(""),
+  );
+  expect(preset).toContain("app:1");
+  expect(preset).not.toContain("dummy-value");
+});
+
+test("独立终端与异常日志筛选互不干扰，规则可复用", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      original = ipc.invoke;
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "docker_terminal") {
+        w.dockerExec = [a.user, a.workdir, a.shell];
+        return;
+      }
+      if (cmd === "docker_request" && a.action === "logs")
+        return { logs: "before\nERROR client\nERROR noise\nok" };
+      return original(cmd, a);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  const node = page.locator(".resource-node").filter({ hasText: "本机引擎" });
+  await node.click();
+  const tab = page.locator(".op-session:visible");
+  await tab.getByText("加载容器", { exact: true }).click();
+  await tab.getByText("异常日志", { exact: true }).click();
+  await tab.getByLabel("排除关键词").fill("noise");
+  await tab.getByLabel("搜索日志").fill("client");
+  await expect(tab.locator("pre mark")).toHaveText("client");
+  await expect(tab.locator("pre")).not.toContainText("noise");
+  await tab.getByText("保存规则", { exact: true }).click();
+  await tab.getByLabel("排除关键词").fill("");
+  await tab.getByText(/client · 排除 noise/).click();
+  await expect(tab.getByLabel("排除关键词")).toHaveValue("noise");
+  await tab.getByText("独立终端", { exact: true }).click();
+  await page.getByLabel("容器用户").fill("1000");
+  await page.getByLabel("工作目录", { exact: true }).fill("/app");
+  await page.locator(".ant-modal .ant-btn-primary").click();
+  await page.locator(".ant-modal-confirm .ant-btn-primary").click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).dockerExec))
+    .toEqual(["1000", "/app", "/bin/sh"]);
+  await expect(tab.locator(".ssh-pane")).toBeVisible();
+  await node.click();
+  await expect(tab.getByLabel("排除关键词")).toHaveValue("noise");
+  await expect(page.locator(".op-session")).toHaveCount(2);
+});
+test("副本预览取消后不提交变更", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      orig = ipc.invoke;
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "docker_request") {
+        if (a.action === "composeTarget")
+          return {
+            project: "example",
+            service: "api",
+            path: "/fixture.yaml",
+            directory: "/",
+            envFiles: "",
+          };
+        if (a.action === "composeScalePreview")
+          return { revision: "v", ids: ["a".repeat(64)] };
+        if (a.action === "composeScale") w.sent = true;
+      }
+      return orig(cmd, a);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("调整副本", { exact: true }).click();
+  await page.getByText("预览副本变化").click();
+  await expect(page.locator(".ant-modal-confirm")).toContainText("副本 1 → 2");
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  expect(await page.evaluate(() => (window as any).sent)).toBeFalsy();
+});
+
+test("告警静音仍记录恢复，缺失采样保持待核实", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      original = ipc.invoke;
+    const timeout = w.setTimeout.bind(w);
+    w.setTimeout = (fn: any, ms: number, ...args: any[]) => {
+      if (ms === 30000) {
+        w.sampleNow = fn;
+        return 0;
+      }
+      return timeout(fn, ms, ...args);
+    };
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "docker_request" && a.action === "usageSnapshot")
+        return w.missing ? [] : [["a".repeat(64), w.low ? "1%" : "90%", "32%"]];
+      if (cmd === "docker_request" && a.action === "eventWindow") return [];
+      return original(cmd, a);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("配置对比与告警", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("静音 30 分钟").click();
+  await dialog.getByText("启用告警").click();
+  await expect(dialog).toContainText("CPU 超限");
+  await expect(page.locator(".ant-message-notice")).toHaveCount(0);
+  await page.evaluate(async () => {
+    const w = window as any;
+    w.missing = true;
+    await w.sampleNow();
+  });
+  await expect(dialog).toContainText("待采样");
+  await expect(dialog).not.toContainText("已恢复");
+  await page.evaluate(async () => {
+    const w = window as any;
+    w.missing = false;
+    w.low = true;
+    await w.sampleNow();
+  });
+  await dialog.locator("summary").click();
+  await expect(dialog.locator("details")).toContainText("已恢复");
+});
+test("容器最近发布入口只查看当前 ID，取消不提交回滚", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      original = ipc.invoke;
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "docker_request" && a.action === "releaseHistory") {
+        w.targetRelease = a.container;
+        return {
+          rows: [
+            {
+              name: "demo-api",
+              id: "release",
+              time: "2026-01-01T12:00:00Z",
+              status: 1,
+              created: a.container,
+              before: "demo:1",
+              after: "demo:2",
+            },
+          ],
+        };
+      }
+      return original(cmd, a);
+    };
+  });
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("最近发布与回滚", { exact: true }).click();
+  await expect(page.locator(".ant-modal-confirm")).toContainText(
+    "demo:1 → demo:2",
+  );
+  await page.locator(".ant-modal-confirm .ant-btn-default").click();
+  expect(await page.evaluate(() => (window as any).targetRelease)).toBe(
+    "a".repeat(64),
+  );
+  expect(
+    await page.evaluate(() =>
+      (window as any).calls.some((x: any) => /rollback/i.test(x.action)),
+    ),
+  ).toBeFalsy();
+});
+
+test("容器端口仅关联同项目环境的已有连接，跳转只加载目录", async ({ page }) => {
+  await page.addInitScript(() => {
+    const w = window as any,
+      ipc = w.__TAURI_INTERNALS__,
+      original = ipc.invoke;
+    w.dbActions = [];
+    ipc.invoke = async (cmd: string, a: any) => {
+      if (cmd === "inventory") {
+        const state = await original(cmd, a);
+        for (const id of ["match", "wrongEnv", "wrongProject", "wrongEngine"]) {
+          state.profiles.push({
+            id,
+            profile: {
+              name: "db-" + id,
+              kind: id === "wrongEngine" ? "mysql" : "postgres",
+              env: id === "wrongEnv" ? "dev" : "local",
+              host: "127.0.0.1",
+              port: 15432,
+              database: "demo",
+              username: "tester",
+            },
+          });
+          if (id !== "wrongProject") state.ops.links.push([id, "project"]);
+        }
+        return state;
+      }
+      if (cmd === "docker_request" && a.action === "details")
+        return {
+          mounts: [],
+          networks: [],
+          ports: [
+            {
+              host: "127.0.0.1",
+              port: "15432",
+              target: "5432/tcp",
+              mode: "published",
+            },
+          ],
+        };
+      if (cmd === "execute") {
+        w.dbActions.push([a.id, a.action]);
+        return { objects: [], views: [], database: "demo" };
+      }
+      return original(cmd, a);
+    };
+  });
+  await page.reload();
+  await page.getByLabel("当前项目").selectOption("project");
+  await page.locator(".resource-node").filter({ hasText: "本机引擎" }).click();
+  await page.getByText("加载容器", { exact: true }).click();
+  await page.getByText("容器详情", { exact: true }).click();
+  const ports = page.getByRole("table", { name: "端口映射" });
+  await expect(ports).not.toContainText("wrong");
+  await ports.getByText("打开 db-match", { exact: true }).click();
+  await expect(page.locator(".picker")).toContainText("db-match");
+  expect(await page.evaluate(() => (window as any).dbActions)).toEqual([
+    ["match", "catalog"],
+  ]);
 });

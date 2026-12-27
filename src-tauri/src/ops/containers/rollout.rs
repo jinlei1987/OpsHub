@@ -2,10 +2,14 @@
 use super::*;
 use std::collections::BTreeMap;
 pub(super) mod compose;
+mod configure;
 mod create;
+pub(super) mod daily;
+pub(super) mod network;
 mod switch;
 #[cfg(test)]
 mod tests;
+mod watch;
 const INVALID: &str = "无法完整识别容器配置，已停止更新";
 const STALE: &str = "容器、镜像或配置已变化，请重新预览";
 const PREVIOUS: &str = "io.opshub.previous";
@@ -208,6 +212,7 @@ fn bindings(old: &Value, new_image: &Value) -> Result<()> {
 
 struct Plan {
     current: Value,
+    desired: Option<Value>,
     previous: Option<Value>,
     summary: Value,
     revision: String,
@@ -241,7 +246,7 @@ fn describe(v: &Value) -> Result<Value> {
     let h = &v["HostConfig"];
     Ok(
         json!({"name":cname(v)?,"id":v["Id"],"image":reference(v)?,"digest":v["Image"],
-        "network":string(h,"NetworkMode")?,"restart":restart(v)?,"ports":ports(h)?,
+        "nano":h["NanoCpus"],"memory":h["Memory"],"swap":h["MemorySwap"],"network":string(h,"NetworkMode")?,"restart":restart(v)?,"ports":ports(h)?,
         "mounts":v["Mounts"].as_array().ok_or(INVALID)?.len(),"variables":env(&v["Config"])?.len(),
         "health":has_health(&v["Config"]),"status":state(v)?}),
     )
@@ -333,6 +338,7 @@ async fn plan(e: &Engine, id: &str, image: &str, rollback: bool) -> Result<Plan>
     ]));
     Ok(Plan {
         current: old,
+        desired: None,
         previous,
         summary,
         revision,
@@ -363,6 +369,18 @@ pub(super) async fn run(
     o: &Options,
     journal: Option<&Journal<'_>>,
 ) -> Result<Value> {
+    if action == "eventWindow" {
+        return watch::timeline(e).await;
+    }
+    if action == "checkImage" {
+        return watch::check(e, id, o).await;
+    }
+    if matches!(
+        action,
+        "configRead" | "configPreview" | "configApply" | "clonePreview" | "cloneApply"
+    ) {
+        return configure::run(e, action, id, o, journal).await;
+    }
     let rollback = matches!(action, "rollbackPreview" | "rollback");
     let plan = plan(e, id, &o.image, rollback).await?;
     if matches!(action, "updatePreview" | "rollbackPreview") {

@@ -1,10 +1,14 @@
 pub(crate) mod containers;
+mod crontab;
 mod docker;
 pub(crate) mod engine;
 pub(crate) mod files;
+pub(crate) mod health;
 pub(crate) mod host;
 mod llm;
 pub(crate) mod managed;
+pub(crate) mod portable;
+pub(crate) mod projects;
 pub(crate) mod repository;
 pub(crate) mod ssh;
 pub(crate) mod tools;
@@ -42,6 +46,41 @@ pub struct Asset {
     key_ref: String,
 }
 impl Asset {
+    fn jump(&self) -> &str {
+        self.ssh.as_ref().map_or("", |s| s.jump.as_str())
+    }
+    fn validate_jump(&self, hop: &Asset) -> Result<()> {
+        if hop.id != self.jump()
+            || hop.id == self.id
+            || hop.kind != "ssh"
+            || hop.ssh.is_none()
+            || self.bastion.is_some()
+            || hop.env != self.env
+            || hop.project != self.project
+        {
+            return Err("请选择同项目同环境的 SSH 跳板机".into());
+        }
+        Ok(())
+    }
+    fn jumps(&self, mut lookup: impl FnMut(&str) -> Result<Asset>) -> Result<Vec<Asset>> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut node = self.clone();
+        seen.insert(node.id.clone());
+        while !node.jump().is_empty() {
+            if !seen.insert(node.jump().to_owned()) || chain.len() >= 6 {
+                return Err("跳板链路循环或超过六级".into());
+            }
+            let hop = lookup(node.jump())?;
+            if node.project == repository::DEMO_PROJECT_ID && hop.project.is_empty() {
+                node.project.clear()
+            }
+            node.validate_jump(&hop)?;
+            chain.push(hop.clone());
+            node = hop;
+        }
+        Ok(chain)
+    }
     fn public(&self) -> Value {
         let mut data = json!(self);
         data.as_object_mut().unwrap().remove("keyRef");
@@ -55,6 +94,9 @@ impl Asset {
                 return Err("资源类型与 SSH 参数不匹配".into());
             }
             opts.check()?;
+            if !opts.jump.is_empty() && (self.id == opts.jump || self.bastion.is_some()) {
+                return Err("跳板机不能指向自身或与堡垒机同时使用".into());
+            }
         }
         if let Some(b) = &self.bastion {
             match self.kind.as_str() {
@@ -139,7 +181,7 @@ pub fn project_save(
     id: String,
     name: String,
     password: Option<String>,
-) -> Result<String> {
+) -> Result<serde_json::Value> {
     valid_name(&name)?;
     if matches!(name.trim(), "未分组" | DEMO_PROJECT) {
         return Err("请使用其他项目名称".into());
@@ -149,27 +191,18 @@ pub fn project_save(
     } else {
         uuid(&id)?
     };
-    audited(
+    let recovery = audited(
         "project_save",
         key,
         if id.is_empty() {
-            project_keys::create(&key.to_string(), &name, password.unwrap_or_default())
+            project_keys::create(&key.to_string(), &name, password.unwrap_or_default()).map(Some)
         } else {
             project_keys::guard(&id)?;
-            service.db.save_project(&id, &name, false)
+            service.db.save_project(&id, &name, false).map(|_| None)
         },
     )?;
-    Ok(key.to_string())
+    Ok(serde_json::json!({"id":key.to_string(),"recovery":recovery}))
 }
-#[tauri::command]
-pub fn project_link(service: State<Service>, connection: String, project: String) -> Result<()> {
-    audited(
-        "project_link",
-        uuid(&connection)?,
-        service.db.link_database(&connection, &project),
-    )
-}
-
 #[tauri::command]
 pub async fn asset_save(
     links: State<'_, managed::Links>,

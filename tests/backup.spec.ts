@@ -11,6 +11,7 @@ test("备份默认使用 JDBC，恢复先预览，改变口令后重新核验", 
       env: "dev",
     };
     const calls: string[] = [];
+    let schedule: null | object = null;
     Object.assign(window, {
       isTauri: true,
       calls,
@@ -24,6 +25,29 @@ test("备份默认使用 JDBC，恢复先预览，改变口令后重新核验", 
             };
           if (cmd === "execute")
             return { objects: ["public.orders"], views: [], version: "dev" };
+          if (cmd === "backup_history")
+            return args.action === "list"
+              ? Array.from({ length: 8 }, (_, n) => ({
+                  name: "sample" + n + ".opsbak",
+                  scheduled: true,
+                  uid: String(n),
+                  size: 100,
+                  time: 1,
+                }))
+              : null;
+          if (cmd === "backup_schedule") {
+            if (args.id !== "pg") throw "错误目标";
+            if (args.action === "save") {
+              if (args.passphrase !== "fixture-key") throw "口令无效";
+              schedule = {
+                hours: args.hours,
+                directory: "fixture-dir",
+                next: 123456,
+              };
+            }
+            if (args.action === "stop") schedule = null;
+            return schedule;
+          }
           if (cmd === "database_backup") {
             const { action, tables, token, password } = args.request;
             calls.push(action);
@@ -66,6 +90,21 @@ test("备份默认使用 JDBC，恢复先预览，改变口令后重新核验", 
   await expect(modal).toBeHidden();
   await db.click(right);
   await context("备份与恢复").click();
+  await modal.getByText("定时计划").click();
+  await modal.locator("summary").filter({ hasText: "备份记录" }).click();
+  await expect(modal.getByText("清理", { exact: true })).toHaveCount(1);
+  await modal.getByText("校验", { exact: true }).first().click();
+  await expect(page.locator(".ant-message")).toContainText("SHA-256");
+  await modal.locator("summary").filter({ hasText: "备份记录" }).click();
+  await modal.getByPlaceholder("至少 8 个字符").fill("fixture-key");
+  const start = modal.getByText("选择目录并启用计划");
+  await expect(start).toBeDisabled();
+  await modal.getByPlaceholder("再输入一次").fill("fixture-key");
+  await start.click();
+  await expect(modal).toContainText("fixture-dir");
+  await expect(modal.getByPlaceholder("至少 8 个字符")).toHaveValue("");
+  await modal.getByText("停用计划").click();
+  await expect(modal).not.toContainText("fixture-dir");
   await modal.getByText("恢复", { exact: true }).click();
   await modal.getByPlaceholder("至少 8 个字符").fill("fixture-key");
   await modal.getByText("选择备份并预览").click();

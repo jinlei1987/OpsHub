@@ -9,6 +9,7 @@ use std::{
 use tauri::{ipc::Channel, State};
 
 struct Terminal {
+    target: uuid::Uuid,
     master: Box<dyn MasterPty + Send>,
     input: std::sync::mpsc::SyncSender<String>,
     kill: Box<dyn ChildKiller + Send + Sync>,
@@ -20,6 +21,17 @@ impl Drop for Terminal {
 }
 #[derive(Default, Clone)]
 pub struct Sessions(Arc<Mutex<HashMap<String, Terminal>>>);
+impl Sessions {
+    pub(super) fn active(&self, id: &str) -> Result<bool> {
+        let target = uuid(id)?;
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| OFFLINE)?
+            .values()
+            .any(|s| s.target == target))
+    }
+}
 pub fn program() -> String {
     #[cfg(windows)]
     {
@@ -157,6 +169,7 @@ pub(super) fn terminal(
     terminals.insert(
         session.clone(),
         Terminal {
+            target,
             master: pair.master,
             input,
             kill: child.clone_killer(),

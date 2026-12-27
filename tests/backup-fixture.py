@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
                     username="root" if mysql else "postgres",
                     host="127.0.0.1",
                     database=params.pop("database", "verify"),
-                    schema=params.pop("schema", ""),
+                    schema="" if action=="change_grant" else params.pop("schema", ""),
                     port=port,
                 ),
                 action=action,
@@ -95,12 +95,141 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
             query = ("use " + db + "; " if mysql else "\\connect " + db + "\n") + query
             return compose("exec", "-T", service, *cmd, input=query)
 
+        if env.get("OPSHUB_TEST_ADMIN") == "1":
+            sql("CREATE TABLE admin_src(id int primary key); INSERT INTO admin_src VALUES (1);")
+            assert any(r[0] == "admin_src" for r in jdbc("capacity")["rows"])
+            assert any(r[:2] == ["admin_src","id"] for r in jdbc("schema_snapshot")["rows"])
+            view = dict(name="admin_view", op="create", body="SELECT id FROM admin_src")
+            assert jdbc("view_save", options=view).get("ok")
+            view["op"] = "replace"
+            info = jdbc("admin_info", options=view)
+            assert any("admin_src" in d for d in info["deps"])
+            view.update(base=info["body"], body="SELECT id FROM admin_src WHERE id > 1")
+            saved = jdbc("view_save", options=view)
+            assert saved.get("ok"), saved.get("error")
+            assert "error" in jdbc("view_save", options=view)
+            assert sql("SELECT COUNT(*) FROM admin_view;").find("0") >= 0
+            for op in ("role", "create", "password", "grant", "join", "leave", "revoke"):
+                opts = dict(op=op, name="readers" if op == "role" else "tester",
+                            role="readers", host="%" if op == "role" else "localhost")
+                if op in ("create", "password"):
+                    opts["secret"] = secrets.token_hex(20)
+                result = jdbc("account_change", options=opts)
+                assert result.get("ok"), (op, result.get("error"))
+            print(kind, "view and account checks passed", flush=True)
+            return
+
+        if env.get("OPSHUB_TEST_DIRECTORY") == "1":
+            schema = "verify" if mysql else "public"
+            user = "'fixture'@'%'" if mysql else "fixture"
+            sql(f"CREATE USER {user}; CREATE TABLE parent(id int primary key);"
+                "CREATE TABLE child(pid int, FOREIGN KEY(pid) REFERENCES parent(id));")
+            sql("ALTER TABLE child MODIFY pid int COMMENT 'parent_ref';" if mysql else
+                "COMMENT ON COLUMN child.pid IS 'parent_ref';")
+            assert jdbc("directory", "parent_ref")["rows"][0][4] == "pid"
+            relation = jdbc("relations")["rows"][0]
+            assert relation[1:6] == ["child", "pid", schema, "parent", "id"]
+            sql("INSERT INTO parent VALUES (1),(42); INSERT INTO child VALUES (42);")
+            table = "parent" if mysql else schema+".parent"
+            hits = jdbc("import_check",json.dumps(dict(object=table,keys=[{"id":"32"},{"id":"42"}])))
+            assert hits["indices"]==[1] and hits["rows"]==[["42"]] and len(hits["versions"][0])==64
+            sql("CREATE FUNCTION sample_fn() RETURNS INT DETERMINISTIC RETURN 17;" if mysql else
+                "CREATE FUNCTION sample_fn() RETURNS integer LANGUAGE sql AS 'SELECT 17';")
+            funcs = jdbc("programs",json.dumps(dict(kind="FUNCTION")))["rows"]
+            fn = next(v[0] for v in funcs if v[1].startswith("sample_fn"))
+            assert "17" in jdbc("programs",json.dumps(dict(kind="FUNCTION",id=fn)))["ddl"]
+            sql("CREATE TABLE sample_import(id int primary key, label varchar(40));"
+                "INSERT INTO sample_import VALUES (1,'original');")
+            obj = "sample_import" if mysql else schema + ".sample_import"
+            matching = jdbc("import_check", json.dumps(dict(object=obj, keys=[{"id":"1"}])))
+            change = dict(kind="batch", table=obj, cells=[
+                dict(keys={"id":"1"}, column="label", value="updated", version=matching["versions"][0])
+            ])
+            preview = jdbc("edit_preview", **change)
+            assert preview["old"] == ["original"]
+            execution = {**change, **preview}
+            assert jdbc("edit_apply", **execution)["written"] == 1
+            assert "error" in jdbc("edit_apply", **execution)
+            assert jdbc("edit_restore", **execution)["written"] == 1
+            sql("CREATE PROCEDURE sample_proc() SELECT 23;" if mysql else
+                "CREATE PROCEDURE sample_proc() LANGUAGE sql AS 'SELECT 23';")
+            sql("CREATE TRIGGER sample_trg BEFORE INSERT ON sample_import FOR EACH ROW SET NEW.label = 'test';" if mysql else
+                "CREATE FUNCTION sample_hook() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';"
+                "CREATE TRIGGER sample_trg BEFORE INSERT ON sample_import FOR EACH ROW EXECUTE FUNCTION sample_hook();")
+            for family, prefix in [("PROCEDURE","sample_proc"), ("TRIGGER","sample_trg")]:
+                listing = jdbc("programs",json.dumps(dict(kind=family)))["rows"]
+                ref = next(k for k, label in listing if label.startswith(prefix))
+                definition = jdbc("programs",json.dumps(dict(kind=family,id=ref)))["ddl"]
+                assert prefix in definition
+
+
+            page = dict(
+                object=relation[4] if mysql else f"{schema}.{relation[4]}",
+                page=1,
+                size=50,
+                filters=[dict(col=relation[5], op="=", value="42")],
+                sorts=[],
+            )
+            assert jdbc("browse", json.dumps(page))["rows"] == [["42"]]
+            request = dict(schema=schema, table="child", account="fixture",
+                           host="%" if mysql else "", permission="SELECT")
+            def change(grant: bool) -> dict[str, Any]:
+                return jdbc("change_grant", grant=grant, **request)
+            assert "error" in jdbc("change_grant", grant=True, schema=schema,
+                                   table="child;", account="fixture", host=request["host"],permission="SELECT")
+            assert change(True).get("sent")
+            assert "error" in change(True)
+            assert any(r[:3]==["fixture",request["host"],"SELECT"] for r in jdbc("grants",json.dumps(request))["direct"])
+            assert change(False).get("sent")
+            assert "error" in change(False)
+            print(kind,"directory, relations and grant/revoke OK",flush=True)
+            return
+
+        if env.get("OPSHUB_TEST_LOCKS") == "1":
+            sql("CREATE TABLE wait_fixture(id int primary key); INSERT INTO wait_fixture VALUES (1);")
+            def hold(statement: str) -> sp.Popen:
+                proc = sp.Popen(
+                    ["docker", "compose", "-f", str(conf), "exec", "-T", service, *cmd],
+                    env=env, stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL, text=True)
+                assert proc.stdin
+                proc.stdin.write(statement)
+                proc.stdin.close()
+                return proc
+
+            pause = "SLEEP(60)" if mysql else "pg_sleep(60)"
+            for stop in [False, True]:
+                holder = hold(f"BEGIN; UPDATE wait_fixture SET id=1 WHERE id=1; SELECT {pause}; ROLLBACK;")
+                time.sleep(1)
+                waiter = hold("UPDATE wait_fixture SET id=1 WHERE id=1;")
+                for _ in range(6):
+                    info = jdbc("diagnostic", "locks")
+                    if info.get("rows"):
+                        break
+                    time.sleep(1)
+                assert info.get("rows"), info.get("error","missing lock")
+                row = info["rows"][0]
+                assert len(row)==7 and row[4]!="—" and row[5]!="—"
+                opts = dict(pid=int(row[1]), terminate=stop, transaction=row[5], statement=row[6])
+                assert "error" in jdbc("blocker", **{**opts,"transaction":"stale"})
+                if not stop:
+                    assert "error" in jdbc("blocker", **{**opts,"statement":"stale"})
+                reply=jdbc("blocker", **opts)
+                assert reply.get("sent"), reply.get("error")
+                holder.wait(timeout=12)
+                waiter.wait(timeout=12)
+                assert jdbc("diagnostic", "locks")["rows"]==[]
+            print(kind,"lock checks OK",flush=True)
+            return
+
+        if env.get("TEST_MONITOR_ONLY") == "1":
+            return backup_cases(kind, mysql, port, sql, jdbc)
         sql("CREATE DATABASE otherdb;")
         sql(
             "CREATE TABLE example(id integer primary key); INSERT INTO example VALUES (42);",
             "otherdb",
         )
-        assert "otherdb" in jdbc("catalog")["databases"]
+        catalog = jdbc("catalog")
+        assert "otherdb" in catalog.get("databases", []), catalog.get("error")
         assert jdbc("query", "SELECT id FROM example", database="otherdb")["rows"] == [
             ["42"]
         ]
@@ -161,6 +290,15 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
         exact = session("begin", "query SELECT id FROM pages WHERE id<1000 ORDER BY id", "next", "rollback")
         assert exact[1]["more"] and not exact[2]["more"] and len(exact[2]["rows"]) == 500
         sql("DROP TABLE pages", "otherdb")
+        saved = session("begin","mark","preview UPDATE example SET id=43 WHERE id=42","apply",
+                        "mark","rewind 1","query SELECT id FROM example","rollback")
+        assert saved[4]["points"] == 2 and saved[5]["points"] == 1 and saved[6]["rows"] == [["42"]]
+        recovered = session("begin", "mark", "preview UPDATE example SET id=43 WHERE id=42",
+                            "apply", "query SELECT missing_column FROM example",
+                            "query SELECT id FROM example", "rewind 1", "query SELECT id FROM example",
+                            "rollback")
+        assert recovered[4]["recovered"] and recovered[5]["rows"] == [["43"]]
+        assert recovered[7]["rows"] == [["42"]]
         changes = session(
             "begin",
             "preview UPDATE example SET id=43 WHERE id=42;",
@@ -244,10 +382,16 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
         print(kind, "transaction checks passed")
         if env.get("TEST_SCOPE_ONLY") == "1":
             return
+        backup_cases(kind, mysql, port, sql, jdbc)
+
+    def backup_cases(
+        kind: str, mysql: bool, port: int, sql: Any, jdbc: Any,
+    ) -> None:
+        service = "dev-" + kind
         serial = "int auto_increment" if mysql else "serial"
         binary = "blob" if mysql else "bytea"
         literal = "X'00ff'" if mysql else "decode('00ff','hex')"
-        sql(f"""create database restored; create database emptycopy;
+        sql(f"""create database opshub_drill_fixture; create database restored; create database emptycopy;
   create table parents(id {serial} primary key,label varchar(50) default 'a''b', price decimal(16,4), content {binary}, at_time timestamp default current_timestamp);
   create table children(id int primary key,pid int, constraint fk_p foreign key(pid) references parents(id));
   create index idx_label on parents(label);
@@ -291,6 +435,14 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
             assert ("result" in response) == ok, (action, db, response.get("error"))
             return response.get("result", {})
 
+        for mode_name in ["replication", "health", "catalog", "metrics"]:
+            result = jdbc("diagnostic", mode_name)
+            assert "rows" in result, (kind, mode_name, result.get("error"))
+            if mode_name == "metrics":
+                assert len(result["rows"][0]) == 5
+            if mode_name == "catalog":
+                assert {"字段", "索引"} <= {row[0] for row in result["rows"]}
+        print(kind, "monitoring OK", flush=True)
         assert len(run("list")["tables"]) == 2
         run("backup", ok=False, tables=["children" if mysql else "public.children"])
         for mode in ["both", "schema", "data"]:
@@ -306,6 +458,15 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
             path.write_bytes(original[:-1])
             run("preview", target, False)
             path.write_bytes(original)
+            if mode == "both":
+                isolated = "opshub_drill_fixture"
+                run("preview", target, False, drill=True)
+                plan = run("preview", isolated, drill=True)
+                assert run("restore", isolated, digest=plan["digest"], drill=True)["rows"] == 3
+                run("preview", isolated, False, drill=True)
+                print(kind, "drill OK", flush=True)
+                if env.get("TEST_MONITOR_ONLY") == "1":
+                    return
             digest = run("preview", target)["digest"]
             run("restore", target, False, digest="changed")
             assert run("restore", target, digest=digest)["rows"] == (
@@ -381,8 +542,13 @@ with tempfile.TemporaryDirectory(dir="docker") as tmp:
             )
 
     try:
-        compose("up", "-d", "--pull", "never")
-        for kind in ["postgres", "mysql"]:
+        kinds = ["postgres", "mysql"]
+        if env.get("TEST_MYSQL_ONLY") == "1":
+            kinds = ["mysql"]
+        elif env.get("TEST_POSTGRES_ONLY") == "1":
+            kinds = ["postgres"]
+        compose("up", "-d", "--pull", "never", *("dev-" + kind for kind in kinds))
+        for kind in kinds:
             test(kind)
     finally:
         compose("down", "--volumes")

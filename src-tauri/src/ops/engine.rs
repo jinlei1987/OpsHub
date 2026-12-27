@@ -47,6 +47,22 @@ pub(super) enum Engine {
     Managed(Arc<Transport>),
 }
 impl Pool {
+    pub(super) fn evict_idle(&self, id: &str) -> Result<()> {
+        const BUSY: &str = "SSH 通道使用中，请先关闭关联会话";
+        let pool = self.0.try_lock().map_err(|_| BUSY)?;
+        if let Some(slot) = pool.get(id) {
+            let mut cached = slot.try_lock().map_err(|_| BUSY)?;
+            if Arc::strong_count(slot) > 1
+                || cached
+                    .as_ref()
+                    .is_some_and(|c| Arc::strong_count(&c.client) > 1)
+            {
+                return Err(BUSY.into());
+            }
+            *cached = None;
+        }
+        Ok(())
+    }
     pub(super) async fn open(
         &self,
         via: Option<&Asset>,
@@ -121,6 +137,9 @@ pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 pub(super) fn remote(args: &[&str]) -> String {
+    if let ["__opshub_log_stat", path] = args {
+        return format!("stat -c %s -- {}", quote(path));
+    }
     format!(
         "docker {SOCKET} {}",
         args.iter().map(|v| quote(v)).collect::<Vec<_>>().join(" ")
@@ -170,6 +189,14 @@ async fn collect(
     Ok(())
 }
 impl Engine {
+    pub(super) async fn log_size(&self, path: &str) -> Option<u64> {
+        // Docker Desktop 的路径在虚拟机内。不得改读本机同名文件，也不启动特权容器。
+        if matches!(self, Self::Local) {
+            return None;
+        }
+        let out = self.run(&["__opshub_log_stat", path], &[]).await.ok()?;
+        std::str::from_utf8(&out.out).ok()?.trim().parse().ok()
+    }
     pub(super) fn closed(&self) -> bool {
         matches!(self,Self::Managed(c) if c.is_closed())
     }
@@ -193,10 +220,21 @@ impl Engine {
     pub(super) async fn pipe(
         &self,
         args: &[&str],
+        src: impl AsyncRead + Unpin,
+        dst: impl AsyncWrite + Unpin,
+        limit: u64,
+        seconds: u64,
+    ) -> Result<Vec<u8>> {
+        self.pipe_logged(args, src, dst, limit, seconds, None).await
+    }
+    pub(super) async fn pipe_logged(
+        &self,
+        args: &[&str],
         mut src: impl AsyncRead + Unpin,
         mut dst: impl AsyncWrite + Unpin,
         limit: u64,
         seconds: u64,
+        progress: Option<&tauri::ipc::Channel<Vec<u8>>>,
     ) -> Result<Vec<u8>> {
         let mut err = Vec::new();
         let result = timeout(Duration::from_secs(seconds), async {
@@ -225,6 +263,9 @@ impl Engine {
                             ChannelMsg::ExtendedData { data, .. } => {
                                 if err.len() + data.len() > LIMIT {
                                     return Err("Docker 错误输出过大".into());
+                                }
+                                if let Some(ch) = progress {
+                                    let _ = ch.send(data.to_vec());
                                 }
                                 err.extend_from_slice(&data);
                             }
@@ -275,7 +316,27 @@ impl Engine {
             let (_, _, _, status) = tokio::try_join!(
                 send,
                 collect(stdout, &mut dst, limit),
-                collect(stderr, &mut err, LIMIT as u64),
+                async {
+                    let mut stderr = stderr;
+                    let mut data = [0; 4096];
+                    loop {
+                        let n = stderr
+                            .read(&mut data)
+                            .await
+                            .map_err(|_| FAILED.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        if err.len() + n > LIMIT {
+                            return Err("Docker 错误输出过大".to_owned());
+                        }
+                        if let Some(ch) = progress {
+                            let _ = ch.send(data[..n].to_vec());
+                        }
+                        err.extend_from_slice(&data[..n]);
+                    }
+                    Ok(())
+                },
                 async { child.wait().await.map_err(|_| String::from(FAILED)) }
             )?;
             Ok(status.code().unwrap_or(-1) as u32)

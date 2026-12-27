@@ -1,6 +1,10 @@
 <script setup lang="ts">
+import TerminalPane from "./TerminalPane.vue";
+import { preview } from "./docker-client";
 import { computed, ref, watch } from "vue";
 import {
+  Activity,
+  LoaderCircle,
   Plus,
   Pencil,
   Database,
@@ -12,6 +16,12 @@ import { useOps, labels, icons, type Kind } from "../../stores/ops";
 import { useWorkspace } from "../../stores/workspace";
 import { names, titleOf, type Connection } from "../../api/client";
 import { mask } from "../../api/privacy";
+import { useResourceHealth } from "../../stores/resource-health";
+import AuditCenter from "./audit-center.vue";
+import MonitorCenter from "./monitor-center.vue";
+import ProjectOverview from "./project-overview.vue";
+import InspectionPanel from "./inspection-panel.vue";
+import HostDashboard from "./host-dashboard.vue";
 import SshConsole from "./SshConsole.vue";
 import DockerView from "./DockerView.vue";
 import ModelCenter from "./ModelCenter.vue";
@@ -19,7 +29,9 @@ import ModelChat from "./ModelChat.vue";
 const hub = useOps(),
   ws = useWorkspace();
 const emit = defineEmits<{ database: [] }>();
+const { check, results, busy, progress } = useResourceHealth();
 const filter = ref("");
+
 const dbs = computed(() =>
   ws.saved.filter((c) => hub.owner(c.id) === hub.project),
 );
@@ -64,7 +76,9 @@ function query(c: Connection) {
       <div class="op-tiles">
         <button @click="emit('database')" aria-label="添加数据库">
           <Database /><span
-            >数据库<strong>{{ dbs.length }}</strong></span
+            >数据库<strong>{{
+              dbs.filter((c) => !filter || c.profile.env === filter).length
+            }}</strong></span
           ><Plus />
         </button>
         <button
@@ -76,10 +90,31 @@ function query(c: Connection) {
           <component :is="icons[k]" /><span
             >{{ labels[k]
             }}<strong>{{
-              hub.assets.filter((a) => a.kind === k).length
+              hub.assets.filter(
+                (a) => a.kind === k && (!filter || a.env === filter),
+              ).length
             }}</strong></span
           ><Plus />
         </button>
+      </div>
+      <div class="op-line board-actions">
+        <button
+          class="op-stroke"
+          :disabled="busy || !sections.length"
+          @click="
+            check(
+              sections.flatMap((g) =>
+                [...g.connections, ...g.assets].map((t) => t.id),
+              ),
+            )
+          "
+        >
+          <LoaderCircle v-if="busy" class="spin" /><Activity v-else />检测连接
+        </button>
+        <InspectionPanel /><MonitorCenter :env="filter" />
+        <HostDashboard :key="hub.project" :env="filter" /><AuditCenter
+          :key="hub.project"
+        /><small role="status">{{ progress }}</small>
       </div>
       <div class="op-line board-filter">
         <h3 class="op-grow">项目资源</h3>
@@ -93,6 +128,7 @@ function query(c: Connection) {
           {{ label }}
         </button>
       </div>
+      <ProjectOverview :env="filter" :checks="results" />
       <section v-for="g in sections" :key="g.env" class="op-group">
         <h4>
           {{ g.label }}
@@ -111,6 +147,22 @@ function query(c: Connection) {
             ><small>{{ labels[a.kind] }}</small
             ><span>{{ mask(hub.describe(a)) }}</span>
           </button>
+          <button
+            :disabled="busy"
+            :style="{
+              color:
+                results[a.id]?.ok === undefined
+                  ? 'var(--secondary)'
+                  : results[a.id].ok
+                    ? 'var(--green)'
+                    : 'var(--red)',
+            }"
+            :title="results[a.id]?.hint || '检测连接'"
+            @click="check([a.id])"
+          >
+            {{ results[a.id]?.label || "检测" }}
+          </button>
+          <button title="移至项目" @click="hub.move(a.id)"><Layers3 /></button>
           <button title="编辑资源" @click="hub.edit(a.kind, a)">
             <Pencil />
           </button>
@@ -123,12 +175,21 @@ function query(c: Connection) {
             ><span>{{ mask(c.profile.database) }}</span>
           </button>
           <button
-            title="移至项目"
-            @click="
-              hub.moving = c.id;
-              hub.dialog = 'move';
-            "
+            :disabled="busy"
+            :style="{
+              color:
+                results[c.id]?.ok === undefined
+                  ? 'var(--secondary)'
+                  : results[c.id].ok
+                    ? 'var(--green)'
+                    : 'var(--red)',
+            }"
+            :title="results[c.id]?.hint || '检测连接'"
+            @click="check([c.id])"
           >
+            {{ results[c.id]?.label || "检测" }}
+          </button>
+          <button title="移至项目" @click="hub.move(c.id)">
             <Layers3 />
           </button>
           <button @click="query(c)">查询<ChevronRight /></button>
@@ -162,6 +223,45 @@ function query(c: Connection) {
       :auto-connect="tab.autoConnect"
       @started="hub.consumeConnect(tab.key)"
     />
+    <TerminalPane
+      v-else-if="tab.dockerShell"
+      :asset="
+        hub.state.assets.find(
+          (a) =>
+            a.kind === 'ssh' &&
+            a.id === tab.asset.via &&
+            a.project === tab.asset.project &&
+            a.env === tab.asset.env,
+        ) || tab.asset
+      "
+      :docker="tab.dockerShell"
+      :hosts="[]"
+      :tab-key="tab.key"
+      :visible="hub.page === tab.key"
+      :auto-connect="tab.autoConnect"
+      :number="1"
+      active
+      :font="14"
+      :split="false"
+      @started="hub.consumeConnect(tab.key)"
+      @reopen="
+        async () => {
+          if (
+            await preview(
+              '重新进入容器',
+              tab.asset.name +
+                ' · ' +
+                tab.dockerShell!.name +
+                ' · ' +
+                tab.dockerShell!.shell,
+            )
+          ) {
+            const t = hub.opened.find((t) => t.key === tab.key);
+            if (t) t.autoConnect = true;
+          }
+        }
+      "
+    />
     <DockerView
       v-else-if="tab.asset.kind === 'docker'"
       :asset="tab.asset"
@@ -171,3 +271,13 @@ function query(c: Connection) {
     <ModelChat v-else :asset="tab.asset" />
   </section>
 </template>
+
+<style scoped>
+.board-actions {
+  margin-top: var(--lg);
+  flex-wrap: wrap;
+}
+.board-actions small {
+  color: var(--secondary);
+}
+</style>

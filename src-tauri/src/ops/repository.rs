@@ -1,12 +1,14 @@
-use crate::project_keys as keys;
+pub(super) mod portable;
+pub(crate) mod projects;
 pub(crate) mod releases;
 use super::{Asset, Result};
+use crate::project_keys as keys;
 use crate::repository::Repository;
 use rusqlite::{params, Connection, Row};
 use serde_json::{json, Value};
 
 // 仅用于显式选择内置项目。落库沿用旧的空归属，避免迁移已有资源及凭据。
-const DEMO_PROJECT_ID: &str = "builtin:demo";
+pub(super) const DEMO_PROJECT_ID: &str = "builtin:demo";
 const FAILURE: &str = "无法读取项目资源";
 fn row(r: &Row<'_>) -> rusqlite::Result<Asset> {
     let mut asset: Asset =
@@ -36,12 +38,12 @@ fn require_project<'a>(db: &Connection, project: &'a str) -> Result<&'a str> {
 pub(crate) fn link(db: &Connection, connection: &str, project: &str) -> Result<()> {
     let project = require_project(db, project)?;
     db.execute("INSERT INTO dh_ops_link(connection_id,project_id) VALUES(?1,?2)
-    ON CONFLICT(connection_id) DO UPDATE SET project_id=excluded.project_id,updated_at=CURRENT_TIMESTAMP",params![connection,project]).map_err(|_|"无法关联项目")?;
+    ON CONFLICT(connection_id) DO UPDATE SET project_id=excluded.project_id,deleted=0,user_deleted=0,updated_at=CURRENT_TIMESTAMP",params![connection,project]).map_err(|_|"无法关联项目")?;
     Ok(())
 }
 impl Repository {
     pub fn owner(&self, id: &str) -> Result<String> {
-        self.open()?.query_row("SELECT COALESCE((SELECT project_id FROM dh_ops_link WHERE connection_id=?1 AND deleted=0),'')",[id],|r|r.get(0)).map_err(|_|FAILURE.into())
+        self.open()?.query_row("SELECT COALESCE((SELECT project_id FROM dh_ops_link WHERE connection_id=?1 AND deleted=0 AND user_deleted=0),'')",[id],|r|r.get(0)).map_err(|_|FAILURE.into())
     }
     pub fn require_project(&self, project: &str) -> Result<()> {
         self.require_existing(project)?;
@@ -69,6 +71,10 @@ impl Repository {
             connection_id TEXT PRIMARY KEY,project_id TEXT NOT NULL,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
             deleted INTEGER DEFAULT 0,user_deleted INTEGER DEFAULT 0);").map_err(|_|FAILURE)?;
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS dh_ops_project_links ON dh_ops_link(project_id,deleted)",
+        )
+        .map_err(|_| FAILURE)?;
         db.execute_batch(releases::SCHEMA)
             .map_err(|_| FAILURE.into())
     }
@@ -87,7 +93,7 @@ impl Repository {
         )
         .map_err(|_| FAILURE)?;
         let assets=query("SELECT profile,key_ref FROM dh_ops_asset WHERE deleted=0 AND user_deleted=0 ORDER BY rowid",|r|Ok(row(r)?.public())).map_err(|_|FAILURE)?;
-        let links=query("SELECT l.connection_id,l.project_id FROM dh_ops_link l JOIN dh_connection d ON d.id=l.connection_id WHERE d.deleted=0 AND d.user_deleted=0 AND l.deleted=0",|r|Ok(json!([r.get::<_,String>(0)?,r.get::<_,String>(1)?]))).map_err(|_|FAILURE)?;
+        let links=query("SELECT l.connection_id,l.project_id FROM dh_ops_link l JOIN dh_connection d ON d.id=l.connection_id WHERE d.deleted=0 AND d.user_deleted=0 AND l.deleted=0 AND l.user_deleted=0",|r|Ok(json!([r.get::<_,String>(0)?,r.get::<_,String>(1)?]))).map_err(|_|FAILURE)?;
         Ok(json!({"projects":projects,"assets":assets,"links":links}))
     }
     pub(super) fn project_name(&self, id: &str) -> Result<String> {
@@ -102,41 +108,16 @@ impl Repository {
             )
             .map_err(|_| "项目不存在".into())
     }
-    pub(super) fn save_project(&self, id: &str, name: &str, new: bool) -> Result<()> {
+    pub(crate) fn save_project(&self, id: &str, name: &str, new: bool) -> Result<()> {
         let sql = if new {
             "INSERT INTO dh_ops_project(id,name) VALUES(?1,?2)"
         } else {
-            "UPDATE dh_ops_project SET name=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted=0"
+            "UPDATE dh_ops_project SET name=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted=0 AND user_deleted=0"
         };
         if self.open()?.execute(sql, params![id, name]).ok() != Some(1) {
             return Err("名称重复或项目已失效".into());
         }
         Ok(())
-    }
-    pub(super) fn link_database(&self, connection: &str, project: &str) -> Result<()> {
-        if let Some(t) = self.get(connection)?.0.tunnel {
-            t.check_project(project)?;
-        }
-        self.require_project(project)?;
-        let mut db = self.open()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| FAILURE)?;
-        let before = self.owner(connection)?;
-        let after = require_project(&tx, project)?;
-        if before != after {
-            if keys::managed(self) && self.has_copies(connection)? {
-                return Err("请先处理该连接的回收副本".into());
-            }
-            if self.get(connection)?.1 {
-                let pass = zeroize::Zeroizing::new(self.secret(connection)?);
-                let store = "dev.datahub.desktop";
-                keys::put(&tx, after, store, connection, pass.as_bytes())?;
-                keys::remove(&tx, &before, store, connection)?;
-            }
-        }
-        link(&tx, connection, project)?;
-        tx.commit().map_err(|_| FAILURE.into())
     }
     pub(super) fn asset(&self, id: &str, kind: &str) -> Result<Asset> {
         let a=self.open()?.query_row("SELECT profile,key_ref FROM dh_ops_asset WHERE id=?1 AND deleted=0 AND user_deleted=0",[id],row).map_err(|_|"资源已失效")?;
@@ -182,6 +163,18 @@ impl Repository {
         }
         if a.kind == "docker" {
             self.docker_host(a)?;
+        }
+        if !a.jump().is_empty() {
+            a.jumps(|id| self.asset(id, "ssh"))?;
+        }
+        if a.kind == "ssh"
+            && old.is_some()
+            && (a.ssh.is_none() || old.is_some_and(|v| v.jump() != a.jump()))
+        {
+            let in_use:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM dh_ops_asset WHERE project_id=?1 AND deleted=0 AND user_deleted=0 AND json_extract(profile,'$.ssh.jump')=?2)",params![a.project,a.id],|r|r.get(0)).map_err(|_|FAILURE)?;
+            if in_use {
+                return Err("该主机被用作跳板，请先解除下游主机的关联".into());
+            }
         }
         let encode = |v: &Asset| serde_json::to_string(v).map_err(|_| FAILURE);
         let saved = if let Some(before) = old {

@@ -1,6 +1,6 @@
 use super::*;
 
-async fn compose(
+pub(super) async fn compose(
     e: &Engine,
     o: &Options,
     files: &[&str],

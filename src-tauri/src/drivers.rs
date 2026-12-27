@@ -24,6 +24,7 @@ const LIMIT: u64 = 64 * 1024 * 1024;
 #[derive(Default)]
 pub struct DriverStore {
     pub access: tokio::sync::RwLock<()>,
+    pub(crate) uploads: Mutex<Option<(Instant, Vec<PathBuf>)>>,
     drop: Mutex<Option<PathBuf>>,
     preview: Mutex<Option<Candidate>>,
 }
@@ -313,6 +314,12 @@ pub fn on_drop(window: &tauri::Window, event: &tauri::WindowEvent) {
             } else {
                 None
             };
+            if paths.len() <= 100 {
+                if let Ok(mut store) = svc.drivers.uploads.lock() {
+                    *store = Some((Instant::now(), paths.clone()));
+                }
+                let _ = window.emit("ssh-file-drop", ());
+            }
             let _ = window.emit("driver-drop", ());
         }
     }

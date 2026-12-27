@@ -145,6 +145,16 @@ pub struct Plan {
     payload: Value,
 }
 impl Plan {
+    pub fn batch_summary(&self) -> Option<String> {
+        let table = self.payload["table"].as_str()?;
+        let (label, count) = match self.payload["kind"].as_str()? {
+            "insert" => ("新增记录", self.payload["records"].as_array()?.len()),
+            "batch" => ("修改单元格", self.payload["cells"].as_array()?.len()),
+            "deleteRows" => ("删除记录", self.payload["records"].as_array()?.len()),
+            _ => return None,
+        };
+        Some(format!("{table} · {label} {count} 项"))
+    }
     pub fn expired(&self) -> bool {
         self.created.elapsed() >= Duration::from_secs(300)
     }
@@ -316,6 +326,7 @@ impl Service {
                 .id
                 .clone()
         };
+        self.db.scoped(&id)?.0.writable()?;
         let (p, known) = self.endpoint(&id)?;
         if password.trim().is_empty() || password != known {
             return Err("当前连接密码不正确，未执行变更".into());

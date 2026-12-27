@@ -1,8 +1,10 @@
 mod archive;
 mod batch;
+mod distribute;
 mod operations;
 mod relay;
 mod search;
+mod sync;
 mod tail;
 pub(crate) mod transfer;
 use super::{
@@ -303,6 +305,7 @@ async fn run(s: &SftpSession, req: &Request) -> Result<Value> {
         "extract" => archive::unpack(s, req, &dir, &path).await,
         "history" => tail::history(s, &path, req).await,
         "tail" => tail::read(s, &path, req).await,
+        "segment" => tail::segment(s, &path, req).await,
         "read" => {
             let (text, version) = read_limited(s, &path, EDIT_LIMIT).await?;
             Ok(json!({"text":text,"version":version}))
@@ -313,6 +316,7 @@ async fn run(s: &SftpSession, req: &Request) -> Result<Value> {
 }
 #[tauri::command]
 pub async fn ssh_files(
+    service: State<'_, crate::service::Service>,
     links: State<'_, Links>,
     session: String,
     request: Request,
@@ -321,10 +325,45 @@ pub async fn ssh_files(
         return relay::relay(&links, &session, &request).await;
     }
     let live = links.get(&session)?;
+    if request.action == "drop" {
+        let (_, paths) = service
+            .drivers
+            .uploads
+            .lock()
+            .map_err(|_| LOCAL)?
+            .take()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(5))
+            .ok_or(LOCAL)?;
+        let parent = paths.first().and_then(|p| p.parent()).ok_or(LOCAL)?;
+        let mut rows = vec![];
+        for p in &paths {
+            if p.parent() != Some(parent) || p.is_symlink() || (!p.is_file() && !p.is_dir()) {
+                return Err(LOCAL.into());
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| filename(s))
+                .ok_or(LOCAL)?;
+            rows.push(json!({"name":name,"dir":p.is_dir()}));
+        }
+        crate::backup::confirm(format!(
+            "允许为 {} 上传拖入的 {} 项，授权本次会话访问所在目录 {}？",
+            live.asset.name,
+            rows.len(),
+            parent.display()
+        ))
+        .await?;
+        let root = parent.canonicalize().map_err(|_| LOCAL)?;
+        let id = root_id(&root);
+        *live.root.lock().map_err(|_| LOCAL)? = Some(root);
+        return Ok(json!({"rows":rows,"rootId":id,"path":"","root":"拖入的文件"}));
+    }
     if matches!(request.action.as_str(), "choose" | "local") {
         return local(&live, &request).await;
     }
     let action = match request.action.as_str() {
+        "packZip" => "sftp_pack_download",
         "mkdir" => "sftp_mkdir",
         "new" => "sftp_new",
         "rename" => "sftp_rename",
@@ -337,6 +376,12 @@ pub async fn ssh_files(
         "chmod" => "sftp_chmod",
         "list" => "sftp_list",
         "read" => "sftp_read",
+        "compareDirs" => "sftp_compare",
+        "syncFile" => "sftp_sync",
+        "syncDownload" => "sftp_sync_download",
+        "segment" => "sftp_segment",
+        "distributePreview" => "sftp_distribution_preview",
+        "distributeFile" => "sftp_distribution",
         "search" => "sftp_search",
         "history" => "sftp_history",
         "tail" => "sftp_tail",
@@ -346,6 +391,76 @@ pub async fn ssh_files(
         "extract" => "sftp_extract",
         _ => return Err(FAILED.into()),
     };
+    let distribution = matches!(
+        request.action.as_str(),
+        "distributeFile" | "distributePreview"
+    );
+    let source = if distribution {
+        let source = links.get(&request.peer)?;
+        if source.asset.project != live.asset.project
+            || source.asset.env != live.asset.env
+            || !filename(&request.name)
+            || request.remote.chars().any(char::is_control)
+            || request.remote.len() > 4096
+        {
+            return Err(FAILED.into());
+        }
+        if request.action == "distributeFile" {
+            let operation = if request.version.is_empty() {
+                "新增"
+            } else {
+                "备份后覆盖"
+            };
+            crate::backup::confirm(format!(
+                "{} · {} · {operation}远端文件？\n{}/{}",
+                live.asset.env, live.asset.name, request.remote, request.name
+            ))
+            .await?;
+            if !std::sync::Arc::ptr_eq(&source, &links.get(&request.peer)?) {
+                return Err("来源已断开".into());
+            }
+        }
+        source
+    } else {
+        live.clone()
+    };
+    if request.action == "syncDownload" {
+        let root = live.root.lock().map_err(|_| LOCAL)?.clone().ok_or(LOCAL)?;
+        crate::backup::confirm(format!(
+            "{} · {}\n从 {}/{} 同步到 {}？{}",
+            live.asset.env,
+            live.asset.name,
+            request.remote,
+            request.name,
+            local_path(&root, &request.local)?.display(),
+            if request.text.is_empty() {
+                "仅新增"
+            } else {
+                "将备份后替换本机文件"
+            }
+        ))
+        .await?
+    }
+    if request.action == "syncFile" && !request.version.is_empty() {
+        crate::backup::confirm(format!(
+            "{} · {} · 备份后覆盖远端文件？\n{}/{}",
+            live.asset.env, live.asset.name, request.remote, request.name
+        ))
+        .await?;
+    }
+    if request.action == "packZip" {
+        let root = live.root.lock().map_err(|_| LOCAL)?.clone().ok_or(LOCAL)?;
+        let dest = local_path(&root, &request.local)?;
+        crate::backup::confirm(format!(
+            "{} · {} · {} 中的 {} 项（含隐藏文件）打包至 {}？",
+            live.asset.env,
+            live.asset.name,
+            request.remote,
+            request.names.len(),
+            dest.join(&request.name).display()
+        ))
+        .await?;
+    }
     batch::confirm(&live, &request).await?;
     if !std::sync::Arc::ptr_eq(&live, &links.get(&session)?) {
         return Err("会话已变化".into());
@@ -354,7 +469,27 @@ pub async fn ssh_files(
         let s = timeout(Duration::from_secs(20), open(&live.client))
             .await
             .map_err(|_| FAILED)??;
-        let result = if request.action == "search" || request.action == "history" {
+        let result = if request.action == "packZip" {
+            let root = live.root.lock().map_err(|_| LOCAL)?.clone().ok_or(LOCAL)?;
+            timeout(
+                Duration::from_secs(180),
+                archive::download(&s, &root, &request),
+            )
+            .await
+            .map_err(|_| "打包超时，请核对本机文件")?
+        } else if distribution
+            || matches!(
+                request.action.as_str(),
+                "compareDirs" | "syncFile" | "syncDownload"
+            )
+        {
+            timeout(
+                Duration::from_secs(if distribution { 600 } else { 90 }),
+                sync::run(&s, &source, &request),
+            )
+            .await
+            .map_err(|_| "同步超时，请核对文件")?
+        } else if matches!(request.action.as_str(), "search" | "history" | "segment") {
             timeout(Duration::from_secs(45), run(&s, &request))
                 .await
                 .map_err(|_| "读取超时，请缩小目录范围")?
@@ -406,6 +541,18 @@ mod tests {
         };
         transfer::test_copy(&s, &temp, &name, true).await.unwrap();
         assert!(transfer::test_copy(&s, &temp, &name, true).await.is_err());
+        let zip = Request {
+            names: vec![name.clone(), "plain.zip".into()],
+            name: "download.zip".into(),
+            mode: root_id(&temp),
+            remote: "/".into(),
+            ..Default::default()
+        };
+        archive::download(&s, &temp, &zip).await.unwrap();
+        assert!(archive::download(&s, &temp, &zip).await.is_err());
+        let file = std::fs::File::open(temp.join("download.zip")).unwrap();
+        let z = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(z.len(), 2);
         req.action = "list".into();
         assert!(run(&s, &req).await.unwrap()["rows"]
             .as_array()
@@ -426,6 +573,13 @@ mod tests {
             .unwrap()
             .iter()
             .any(|h| h["name"] == name && h["line"] == 1));
+        extra.action = "segment".into();
+        let window = run(&s, &extra).await.unwrap();
+        assert_eq!(window["found"], 0);
+        assert_eq!(window["text"], "原文");
+        extra.version = "stale".into();
+        assert!(run(&s, &extra).await.is_err());
+        extra.version.clear();
         extra.action = "history".into();
         assert_eq!(run(&s, &extra).await.unwrap()["lines"], json!(["原文"]));
         extra.destination = format!("/{}", uuid::Uuid::new_v4());

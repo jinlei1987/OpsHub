@@ -39,6 +39,8 @@ async function verify(item: Item) {
 const keyword = ref("");
 const labels = {
   transfer: "传输核对",
+  redisMember: "Redis 成员修改",
+  mongoDocument: "MongoDB 文档变更",
   redisValue: "Redis 字符串修改",
   design: "新增结构（保存定义，不自动移除）",
   insert: "新增记录（保留提交副本，不自动删行）",

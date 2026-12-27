@@ -39,6 +39,10 @@ interface Plan {
   revision: string;
   rollback: boolean;
 }
+import { useMonitoring } from "../../stores/monitoring";
+import { useOps } from "../../stores/ops";
+const monitor = useMonitoring(),
+  hub = useOps();
 const props = defineProps<{
   assetId: string;
   target: string;
@@ -198,6 +202,8 @@ async function apply() {
     const ids = [next.digest.slice(7)];
     if (compose.value) ids.unshift(entry.current.digest.slice(7));
     else if (entry.rollback && next.id) ids.push(next.id);
+    const engine = hub.assets.find((a) => a.id === props.assetId);
+    const tag = props.current.name;
     const reply = await request<{
       cancelled?: boolean;
       created?: string;
@@ -224,6 +230,20 @@ async function apply() {
       },
     );
     if (reply.cancelled) return;
+    if (engine)
+      monitor.add(engine.project, {
+        env: engine.env,
+        id: engine.id,
+        kind: "release",
+        values: [],
+        tag,
+        warning: !!reply.failed || !reply.created,
+        note:
+          tag +
+          " · " +
+          (entry.rollback ? "回滚" : "发布") +
+          (reply.failed ? "失败" : reply.created ? "完成" : "结果未确认"),
+      });
     if (!reply.created || (!compose.value && !reply.backup))
       throw new Error("切换结果未确认，请刷新核对容器状态");
     const warning = reply.historyWarning

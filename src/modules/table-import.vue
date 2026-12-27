@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch, onBeforeUnmount } from "vue";
 import { Modal as AModal, Select as ASelect } from "ant-design-vue";
 import { mask, displayResult, isSensitiveName } from "../api/privacy";
 import { parseTsv } from "../api/sql";
-import type { Field } from "../api/client";
-const props = defineProps<{ fields: Field[]; target: string }>();
+import { api, type Result, type Field } from "../api/client";
+const props = defineProps<{
+  fields: Field[];
+  target: string;
+  id: string;
+  object: string;
+  all: Field[];
+}>();
 const emit = defineEmits<{
   close: [];
-  accept: [Map<string, string | null>[]];
+  accept: [Map<string, string | null>[], Update[]?];
 }>();
 const headers = ref<string[]>([]),
   rows = ref<(string | null)[][]>([]),
@@ -174,16 +180,122 @@ const checked = computed(() => {
     return { issues, error: "数据第 " + issues[0].replace(",", " 行 · ") };
   return { records, issues };
 });
+type Update = {
+  values: (string | null)[];
+  original: (string | null)[];
+  version: string;
+  keys: Record<string, string>;
+};
+const policy = ref("stop"),
+  plan = ref<{
+    inserts: Map<string, string | null>[];
+    updates: Update[];
+    hits: number;
+  }>();
+const keys = computed(() =>
+  props.all.filter((f) => f.primary).map((f) => f.name),
+);
+const keyed = computed(
+  () =>
+    keys.value.length > 0 && keys.value.every((k) => mapping.value.includes(k)),
+);
+watch([checked, policy], () => {
+  plan.value = undefined;
+  error.value = "";
+});
+let disposed = false;
+onBeforeUnmount(() => (disposed = true));
+async function inspect() {
+  const records = checked.value.records;
+  if (!records || busy.value) return;
+  if (!keyed.value) return emit("accept", records);
+  if (plan.value) return emit("accept", plan.value.inserts, plan.value.updates);
+  busy.value = true;
+  error.value = "";
+  const mode = policy.value;
+  try {
+    const inserts: typeof records = [],
+      updates: Update[] = [],
+      seen = new Set<string>();
+    let hits = 0;
+    for (let start = 0; start < records.length; start += 100) {
+      const chunk = records.slice(start, start + 100);
+      const keyRows = chunk.map((row) =>
+        Object.fromEntries(keys.value.map((k) => [k, row.get(k)])),
+      );
+      const raw = await api<Result & { indices: number[] }>("execute", {
+        id: props.id,
+        action: "import_check",
+        text: JSON.stringify({ object: props.object, keys: keyRows }),
+        requestId: crypto.randomUUID(),
+      });
+      if (
+        disposed ||
+        records !== checked.value.records ||
+        policy.value !== mode
+      )
+        return;
+      if (
+        !raw.indices ||
+        !raw.versions ||
+        raw.columns.join("\0") !== props.all.map((f) => f.name).join("\0")
+      )
+        throw Error("表结构已变化，请刷新");
+      const data = displayResult(raw);
+      for (const [i, row] of chunk.entries()) {
+        const at = raw.indices.indexOf(i);
+        if (at < 0) {
+          inserts.push(row);
+          continue;
+        }
+        hits++;
+        if (mode !== "update") continue;
+        const original = data.rows[at],
+          values = [...original],
+          keys: Record<string, string> = Object.create(null);
+        props.all.forEach((f, j) => {
+          if (f.primary) {
+            const v = original[j];
+            if (v == null || v.includes("****")) throw Error("无法核对主键");
+            keys[f.name] = v;
+            return;
+          }
+          if (!row.has(f.name) || row.get(f.name) === original[j]) return;
+          if (!f.editable || original[j]?.includes("****"))
+            throw Error("第 " + (start + i + 1) + " 行涉及只读或脱敏字段");
+          values[j] = row.get(f.name)!;
+        });
+        const key = JSON.stringify(keys);
+        if (seen.has(key)) throw Error("多行匹配同一记录，请先去重");
+        seen.add(key);
+        if (values.some((v, j) => original[j] !== v))
+          updates.push({ values, original, keys, version: raw.versions[at] });
+      }
+    }
+    plan.value = { inserts, updates, hits };
+  } catch (e) {
+    error.value = mask(String(e));
+  } finally {
+    busy.value = false;
+  }
+}
 </script>
 <template>
   <a-modal
     open
     title="导入表数据"
-    ok-text="检查新增草稿"
+    :ok-text="!keyed ? '检查新增草稿' : plan ? '检查导入草稿' : '检查主键冲突'"
+    :confirm-loading="busy"
     cancel-text="取消"
-    :ok-button-props="{ disabled: !checked.records }"
+    :ok-button-props="{
+      disabled:
+        !checked.records ||
+        (!!plan &&
+          ((policy === 'stop' && !!plan.hits) ||
+            !(plan.inserts.length + plan.updates.length))),
+    }"
     @cancel="emit('close')"
-    @ok="checked.records && emit('accept', checked.records)"
+    @ok="inspect"
   >
     <section class="import">
       <b>{{ mask(target) }}</b>
@@ -211,6 +323,27 @@ const checked = computed(() => {
           /></template>
         </div>
       </template>
+      <label v-if="keyed"
+        ><span v-if="all.some((f) => f.primary && f.generated)"
+          >自增或生成的主键仅用于匹配，新增时由数据库分配。</span
+        >目标主键重复时
+        <a-select
+          v-model:value="policy"
+          :disabled="busy"
+          :options="[
+            { label: '停止导入', value: 'stop' },
+            { label: '跳过已有行', value: 'skip' },
+            { label: '更新映射字段', value: 'update' },
+          ]"
+      /></label>
+      <p v-if="plan">
+        预计新增 {{ plan.inserts.length }} 行 · 修改
+        {{ plan.updates.length }} 行 · 主键命中 {{ plan.hits }} 行。{{
+          policy === "stop" && plan.hits
+            ? "发现重复，已停止。"
+            : "更新和新增分批独立确认，取消不会撤销已提交批次。"
+        }}
+      </p>
       <div v-if="checked.issues?.length">
         <button @click="downloadErrors">
           下载 {{ checked.issues.length }} 条错误

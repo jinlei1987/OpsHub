@@ -19,7 +19,17 @@ import asyncssh
 async def handle(process: asyncssh.SSHServerProcess) -> None:
     # 不执行收到的命令，固定回复只用于验证通道和退出码。
     if process.command:
-        process.stdout.write("fixture-ok\n")
+        cmd = process.command
+        if "'image' 'save'" in cmd:
+            process.stdout.write("sample-data\n" * 50000)
+        elif "'image' 'load'" in cmd:
+            if await process.stdin.read() != "sample-data\n" * 50000:
+                process.exit(1)
+                return
+        elif "'image' 'inspect'" in cmd:
+            process.stdout.write("sha256:" + "a" * 64 + "\n")
+        elif "'image' 'ls'" not in cmd:
+            process.stdout.write("fixture-ok\n")
     else:
         process.stdout.write("terminal-ready\n")
         await process.stdin.readline()

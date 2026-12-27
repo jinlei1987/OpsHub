@@ -2,7 +2,7 @@ use super::*;
 use tokio::time::{sleep, Duration, Instant};
 
 fn config(plan: &Plan, backup: &str) -> Result<Value> {
-    let old = &plan.current;
+    let old = plan.desired.as_ref().unwrap_or(&plan.current);
     let mut c = old["Config"].clone();
     let id = string(old, "Id")?;
     c["Image"] = plan.summary["next"]["digest"].clone();
@@ -19,7 +19,7 @@ fn config(plan: &Plan, backup: &str) -> Result<Value> {
     l[PREVIOUS] = json!(id);
     l[BACKUP] = json!(backup);
     l[ORIGINAL] = json!(cname(old)?);
-    l[RESTART] = json!(restart(old)?);
+    l[RESTART] = json!(restart(&plan.current)?);
     l[REFERENCE] = json!(plan.image);
     c["HostConfig"] = old["HostConfig"].clone();
     c["NetworkingConfig"] = networking(old)?;
@@ -64,7 +64,21 @@ fn verify(plan: &Plan, expected: &Value, new: &Value) -> Result<()> {
     {
         return Err(INVALID.into());
     }
-    if new["Mounts"] != plan.current["Mounts"] || networking(new)? != expected["NetworkingConfig"] {
+    // Engine 对只读模式有空串及 ro/rw 两种编码，实际权限仍须逐项相同。
+    let mounts = |v: &Value| {
+        let mut out = v["Mounts"].clone();
+        if plan.desired.is_some() {
+            for m in out.as_array_mut().into_iter().flatten() {
+                if matches!(m["Mode"].as_str(), Some("" | "rw" | "ro")) {
+                    m["Mode"] = Value::Null
+                }
+            }
+        }
+        out
+    };
+    if mounts(new) != mounts(plan.desired.as_ref().unwrap_or(&plan.current))
+        || networking(new)? != expected["NetworkingConfig"]
+    {
         return Err(INVALID.into());
     }
     Ok(())

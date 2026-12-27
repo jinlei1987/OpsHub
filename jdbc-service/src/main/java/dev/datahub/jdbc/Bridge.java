@@ -62,6 +62,15 @@ public final class Bridge {
                 case "edit_preview", "edit_apply", "edit_restore" ->
                         TableEdit.execute(conn, target, request);
                 case "test" -> Map.of("version", conn.getMetaData().getDatabaseProductVersion());
+                case "grants" -> Grants.list(conn,target,JSON.readTree(request.path("text").asText()));
+                case "admin_info","view_save","account_change" -> Administration.run(conn,target,action,request.path("options"));
+                case "change_grant" -> Grants.change(conn,target,request);
+                case "capacity", "schema_snapshot" -> Directory.inspect(conn,target,action.equals("capacity"));
+                case "relations" -> Directory.relations(conn,target);
+                case "import_check" -> Browse.matches(conn,target,JSON.readTree(request.path("text").asText()));
+                case "programs" -> Programs.read(conn,target,JSON.readTree(request.path("text").asText()));
+                case "directory" -> Directory.read(conn,target,request.path("text").asText());
+                case "blocker" -> Diagnostics.resolve(conn,target,request);
                 case "diagnostic", "estimate" ->
                         Diagnostics.read(conn, target, action, request.path("text").asText());
                 case "catalog" -> Queries.catalog(conn, target);

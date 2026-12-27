@@ -15,6 +15,7 @@ const ws = useWorkspace(),
   r = computed(() => ws.tab?.result);
 const props = defineProps<{ ids: number[]; cols: number[] }>();
 type Entry = {
+  version?: string;
   index: number;
   defaults: Set<number>;
   values: (string | null)[];
@@ -32,6 +33,44 @@ const draft = ref<Entry[]>([]),
   deleting = ref(false),
   sheet = ref<HTMLElement>();
 const fields = computed(() => r.value?.fields ?? []);
+// 每次用户动作只记录一份可回退的行快照，整块粘贴与还原均为单步。
+const undo = ref<Entry[][]>([]),
+  redo = ref<Entry[][]>([]);
+function snapshot() {
+  return draft.value.map((r) => ({
+    ...r,
+    values: [...r.values],
+    defaults: new Set(r.defaults),
+  }));
+}
+function remember() {
+  if (!open.value || busy.value || preview.value || deleting.value) return;
+  undo.value.push(snapshot());
+  if (undo.value.length > 40) undo.value.shift();
+  redo.value = [];
+}
+function travel(forward = false) {
+  if (!open.value || busy.value || preview.value || deleting.value) return;
+  const target = (forward ? redo : undo).value.pop();
+  if (!target) return;
+  (forward ? undo : redo).value.push(snapshot());
+  draft.value = target;
+}
+function shortcut(e: KeyboardEvent) {
+  if (e.isComposing || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "z")
+    return;
+  e.preventDefault();
+  e.stopPropagation();
+  travel(e.shiftKey);
+}
+watch(
+  open,
+  () => {
+    undo.value = [];
+    redo.value = [];
+  },
+  { flush: "sync" },
+);
 function allowed(row: Entry, j: number, insert = adding.value) {
   const f = fields.value[j];
   return (
@@ -137,7 +176,7 @@ const edits = computed(() =>
               column: fields.value[j].name,
               value,
               keys: row.keys,
-              version: r.value?.versions?.[row.index],
+              version: row.version ?? r.value?.versions?.[row.index],
               old: row.original[j],
             },
           ],
@@ -148,6 +187,7 @@ function navigate(e: KeyboardEvent, row: Entry, j: number) {
   if (e.key === "Escape") {
     e.stopPropagation();
     e.preventDefault();
+    remember();
     resetCell(row, j);
     return;
   }
@@ -200,6 +240,7 @@ function paste(e: ClipboardEvent, i: number, j: number) {
         return;
       }
     }
+  remember();
   draft.value = rows;
   values.forEach((a, y) =>
     a.forEach((v, x) =>
@@ -281,7 +322,7 @@ async function copyInsert() {
     problem.value = String(e);
   }
 }
-const pendingRows = ref<Map<string, string | null>[][]>([]);
+const pendingRows = ref<{ adding: boolean; rows: Entry[] }[]>([]);
 const completed = ref(0),
   totalImport = ref(0);
 function close() {
@@ -350,7 +391,7 @@ async function submit() {
     token.value = "";
     release();
     if (
-      adding.value &&
+      totalImport.value &&
       pendingRows.value.length &&
       ws.tab === tab &&
       open.value
@@ -388,15 +429,34 @@ watch(
 );
 const destinations = computed(() => {
   const row = blank();
-  return fields.value.filter((_, j) => allowed(row, j, true));
+  return fields.value.filter((f, j) => f.primary || allowed(row, j, true));
 });
-function importRows(rows: Map<string, string | null>[]) {
+function importRows(
+  rows: Map<string, string | null>[],
+  updates: Omit<Entry, "index" | "defaults">[] = [],
+) {
   importing.value = false;
   show("new");
   if (!open.value) return;
   pendingRows.value = [];
   completed.value = 0;
-  totalImport.value = rows.length;
+  totalImport.value = rows.length + updates.length;
+  let cells = 0;
+  for (const row of updates) {
+    const count = row.values.filter((v, i) => v !== row.original[i]).length;
+    if (count > 100) {
+      open.value = false;
+      pendingRows.value = [];
+      message.warning("单行修改超过 100 格");
+      return;
+    }
+    if (!cells || cells + count > 100) {
+      pendingRows.value.push({ adding: false, rows: [] });
+      cells = 0;
+    }
+    cells += count;
+    pendingRows.value.at(-1)!.rows.push({ ...blank(), ...row });
+  }
   let batch: typeof rows = [],
     bytes = 0;
   for (const row of rows) {
@@ -404,18 +464,26 @@ function importRows(rows: Map<string, string | null>[]) {
       new TextEncoder().encode(JSON.stringify(Object.fromEntries(row))).length +
       32;
     if (batch.length && (batch.length === 100 || bytes + n > 950000)) {
-      pendingRows.value.push(batch);
+      if (batch.length)
+        pendingRows.value.push({ adding: true, rows: insertRows(batch) });
       batch = [];
       bytes = 0;
     }
     batch.push(row);
     bytes += n;
   }
-  pendingRows.value.push(batch);
+  if (batch.length)
+    pendingRows.value.push({ adding: true, rows: insertRows(batch) });
   populate(pendingRows.value.shift()!);
 }
-function populate(rows: Map<string, string | null>[]) {
-  draft.value = rows.map((values) => {
+function populate(batch: { adding: boolean; rows: Entry[] }) {
+  adding.value = batch.adding;
+  undo.value = [];
+  redo.value = [];
+  draft.value = batch.rows;
+}
+function insertRows(rows: Map<string, string | null>[]) {
+  return rows.map((values) => {
     const row = blank();
     fields.value.forEach((f, j) => {
       if (allowed(row, j) && values.has(f.name))
@@ -432,6 +500,9 @@ defineExpose({ show, importFile: () => (importing.value = true) });
   <TableImport
     v-if="importing"
     :fields="destinations"
+    :all="fields"
+    :id="ws.tab!.id"
+    :object="ws.tab!.object!"
     :target="ws.connectionName(ws.tab!.id) + ' / ' + ws.tab?.object"
     @close="importing = false"
     @accept="importRows"
@@ -492,7 +563,10 @@ defineExpose({ show, importFile: () => (importing.value = true) });
         <button
           v-if="!totalImport"
           :disabled="busy || draft.length >= 100"
-          @click="draft.push(blank())"
+          @click="
+            remember();
+            draft.push(blank());
+          "
         >
           ＋ 添加一行
         </button>
@@ -526,7 +600,27 @@ defineExpose({ show, importFile: () => (importing.value = true) });
         </tbody>
       </table>
     </div>
-    <div class="sheet" ref="sheet" v-if="!preview && !deleting">
+    <div class="draft-tools" v-if="!preview && !deleting">
+      <button :disabled="busy || !undo.length" @click="travel()">撤销</button
+      ><button :disabled="busy || !redo.length" @click="travel(true)">
+        重做
+      </button>
+      <details v-if="!adding">
+        <summary>待修改 {{ edits.length }} 项</summary>
+        <div v-for="(e, k) in edits" :key="k">
+          {{ mask(JSON.stringify(e.keys)) }} · {{ e.column }}　{{
+            mask(JSON.stringify(e.old))
+          }}
+          → {{ mask(JSON.stringify(e.value)) }}
+        </div>
+      </details>
+    </div>
+    <div
+      class="sheet"
+      @keydown.capture="shortcut"
+      ref="sheet"
+      v-if="!preview && !deleting"
+    >
       <table>
         <thead>
           <tr>
@@ -542,7 +636,8 @@ defineExpose({ show, importFile: () => (importing.value = true) });
               <button
                 :disabled="busy"
                 @click="
-                  draft.length > 1 ? draft.splice(i, 1) : (draft[0] = blank())
+                  remember();
+                  draft.length > 1 ? draft.splice(i, 1) : (draft[0] = blank());
                 "
                 v-if="adding && !totalImport"
               >
@@ -550,7 +645,10 @@ defineExpose({ show, importFile: () => (importing.value = true) });
               </button>
               <button
                 :disabled="busy"
-                @click="row.values = [...row.original]"
+                @click="
+                  remember();
+                  row.values = [...row.original];
+                "
                 v-else-if="!adding"
               >
                 撤销此行
@@ -584,21 +682,28 @@ defineExpose({ show, importFile: () => (importing.value = true) });
                 :disabled="busy || !allowed(row, j)"
                 @paste="paste($event, i, j)"
                 @input="
-                  setCell(row, j, ($event.target as HTMLInputElement).value)
+                  remember();
+                  setCell(row, j, ($event.target as HTMLInputElement).value);
                 "
               />
               <div v-if="allowed(row, j)" class="cell-actions">
                 <button
                   v-if="f.nullable"
                   :disabled="busy"
-                  @click="setCell(row, j, null)"
+                  @click="
+                    remember();
+                    setCell(row, j, null);
+                  "
                 >
                   NULL
                 </button>
                 <button
                   v-if="adding"
                   :disabled="busy"
-                  @click="resetCell(row, j)"
+                  @click="
+                    remember();
+                    resetCell(row, j);
+                  "
                 >
                   默认
                 </button>
@@ -607,7 +712,10 @@ defineExpose({ show, importFile: () => (importing.value = true) });
                     adding && /text|varchar|character varying/i.test(f.base)
                   "
                   :disabled="busy"
-                  @click="setCell(row, j, '')"
+                  @click="
+                    remember();
+                    setCell(row, j, '');
+                  "
                 >
                   空串
                 </button>

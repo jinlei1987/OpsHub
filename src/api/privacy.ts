@@ -53,3 +53,10 @@ export function displayResult(result: Result): Result {
     })),
   };
 }
+
+export const safeDraft = (s: string) =>
+  !isSensitiveName(s) &&
+  mask(s) === s &&
+  !/identified\s+by|auth\s|authorization|api-key|private-key|:\/\/[^/]*@/i.test(
+    s,
+  );
