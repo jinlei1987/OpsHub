@@ -75,7 +75,7 @@ record Target(
         }
         DriverManager.setLoginTimeout(6);
         Connection connection = DriverManager.getConnection(url(), props);
-        if (kind.equals("postgres") && !schema.isEmpty()) {
+        if ((kind.equals("postgres") || kind.equals("kingbase")) && !schema.isEmpty()) {
             // 每次请求都新建 JDBC 连接，未限定对象名也必须使用该标签选定的模式。
             try (var ps =
                     connection.prepareStatement(

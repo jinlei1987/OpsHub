@@ -84,6 +84,7 @@ final class Queries {
         }
         boolean mysql = target.kind().equals("mysql");
         boolean postgres = target.kind().equals("postgres");
+        boolean schemaScoped = postgres || target.kind().equals("kingbase");
         String database = Objects.toString(conn.getCatalog(), "");
         var result = new HashMap<String, Object>();
         if (mysql || postgres) {
@@ -99,35 +100,35 @@ final class Queries {
                                           + " pg_catalog.has_database_privilege(oid,'CONNECT')"
                                           + " ORDER BY datname",
                             database));
-            if (postgres) {
-                result.put("schema", Objects.toString(schema, ""));
-                result.put(
-                        "schemas",
-                        namespaces(
-                                conn,
-                                "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~"
-                                    + " '^pg_' AND nspname<>'information_schema' AND"
-                                    + " pg_catalog.has_schema_privilege(oid,'USAGE') ORDER BY"
-                                    + " nspname",
-                                schema));
-            }
+        }
+        if (schemaScoped) {
+            result.put("schema", Objects.toString(schema, ""));
+            result.put(
+                    "schemas",
+                    namespaces(
+                            conn,
+                            "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~"
+                                + " '^pg_' AND nspname<>'information_schema' AND"
+                                + " pg_catalog.has_schema_privilege(oid,'USAGE') ORDER BY"
+                                + " nspname",
+                            schema));
         }
         var names = new ArrayList<String>();
         var views = new ArrayList<String>();
         var otherObjects = new ArrayList<String>();
         // PostgreSQL 的 schemaPattern 将下划线视作通配符，转义并复核每个返回的命名空间。
         String pattern =
-                postgres && schema != null
+                schemaScoped && schema != null
                         ? schema.replace("_", "\\_").replace("%", "\\%")
                         : schema;
-        if (!(mysql && database.isBlank()) && !(postgres && schema == null))
+        if (!(mysql && database.isBlank()) && !(schemaScoped && schema == null))
             try (var tables =
                     meta.getTables(
                             conn.getCatalog(), pattern, "%", new String[] {"TABLE", "VIEW"})) {
                 while (tables.next() && names.size() < 20000) {
                     String name = tables.getString("TABLE_NAME");
                     String owner = tables.getString("TABLE_SCHEM");
-                    if (postgres && !Objects.equals(schema, owner)) continue;
+                    if (schemaScoped && !Objects.equals(schema, owner)) continue;
                     if (mysql && !database.equals(tables.getString("TABLE_CAT"))) continue;
                     if (owner != null && !owner.isBlank() && !target.kind().equals("mysql"))
                         name = owner + "." + name;

@@ -21,14 +21,16 @@ impl Repository {
                     .chars()
                     .all(|c| c.is_alphanumeric() || "_.$-".contains(c))
         };
-        if !matches!(profile.kind.as_str(), "mysql" | "postgres" | "redis")
-            || (profile.kind == "redis"
-                && database
-                    .parse::<u16>()
-                    .map_or(true, |i| i.to_string() != database))
+        if !matches!(
+            profile.kind.as_str(),
+            "mysql" | "postgres" | "redis" | "kingbase"
+        ) || (profile.kind == "redis"
+            && database
+                .parse::<u16>()
+                .map_or(true, |i| i.to_string() != database))
             || !allowed(database)
             || schema.is_some_and(|s| {
-                profile.kind != "postgres"
+                !matches!(profile.kind.as_str(), "postgres" | "kingbase")
                     || !allowed(s)
                     || s.contains('.')
                     || s.starts_with("pg_")
@@ -119,6 +121,27 @@ mod tests {
             )
             .unwrap();
         assert!(svc.db.scoped(&format!("{mysql}/other/schema")).is_err());
+        std::fs::remove_file(&svc.db.0).unwrap();
+    }
+    #[test]
+    fn kingbase_scope_selects_schema_without_changing_parent() {
+        let svc = crate::tests::service();
+        svc.db.init().unwrap();
+        let p = Profile {
+            kind: "kingbase".into(),
+            name: "kingbase".into(),
+            env: "dev".into(),
+            host: "localhost".into(),
+            port: 54321,
+            database: "AWS7".into(),
+            ..Default::default()
+        };
+        let id = svc.db.insert(&p, None).unwrap();
+        let (target, _) = svc.db.scoped(&format!("{id}/AWS7/REPORT")).unwrap();
+        assert_eq!(target.database, "AWS7");
+        assert_eq!(target.schema, "REPORT");
+        assert_eq!(svc.db.get(&id).unwrap().0.database, "AWS7");
+        assert!(svc.db.scoped(&format!("{id}/AWS7/pg_catalog")).is_err());
         std::fs::remove_file(&svc.db.0).unwrap();
     }
 }

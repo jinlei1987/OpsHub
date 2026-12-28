@@ -524,6 +524,11 @@ const matchesConnection = (c: Connection) =>
   matches(titleOf(c)) ||
   matches(c.profile.database ?? "");
 const PAGE_SIZE = 200;
+function objectLabel(c: Connection, name: string) {
+  const schema = c.profile.schema || ws.catalogs[c.id]?.schema;
+  const prefix = schema ? schema + "." : "";
+  return prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
 function branchesFor(c: Connection) {
   const catalog = ws.catalogs[c.id];
   if (!catalog) return [];
@@ -1322,7 +1327,7 @@ defineExpose({ newConnection });
                                         limits[branch.key] || PAGE_SIZE,
                                       )"
                                       :key="o"
-                                      :title="'预览 ' + mask(o)"
+                                      :title="'预览 ' + mask(objectLabel(entry.conn, o))"
                                       :class="{
                                         chosen:
                                           ws.tab?.id === entry.conn.id &&
@@ -1340,7 +1345,7 @@ defineExpose({ newConnection });
                                     >
                                       <component
                                         :is="OBJECT_TYPES[branch.kind].icon"
-                                      /><span>{{ mask(o) }}</span>
+                                      /><span>{{ mask(objectLabel(entry.conn, o)) }}</span>
                                     </button>
                                     <button
                                       v-if="

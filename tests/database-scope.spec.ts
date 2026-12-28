@@ -1,4 +1,66 @@
 import { test, expect } from "@playwright/test";
+
+test("金仓在数据库下按模式分组对象并保持查询目标", async ({ page }) => {
+  await page.addInitScript(() => {
+    const queries: string[] = [];
+    Object.assign(window, {
+      isTauri: true,
+      queries,
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: any) => {
+          if (cmd === "inventory")
+            return {
+              profiles: [
+                {
+                  id: "kb",
+                  profile: {
+                    kind: "kingbase",
+                    name: "金仓示例",
+                    database: "AWS7",
+                    username: "test",
+                    host: "localhost",
+                    port: 54321,
+                    env: "dev",
+                  },
+                },
+              ],
+              drivers: ["kingbase"],
+            };
+          if (cmd === "execute" && args.action === "catalog") {
+            const [, database = "AWS7", schema = "PUBLIC"] = args.id.split("/");
+            return {
+              database,
+              schema,
+              schemas: ["PUBLIC", "REPORT"],
+              objects: [schema + ".items", schema + ".audit"],
+              views: [schema + ".audit"],
+              version: "V8R6",
+            };
+          }
+          if (cmd === "execute") {
+            queries.push(args.id);
+            return { columns: ["id"], rows: [["1"]] };
+          }
+        },
+      },
+    });
+  });
+  await page.goto("/");
+  await page.getByTitle("金仓示例", { exact: true }).click();
+  await page.getByTitle("模式 REPORT", { exact: true }).click();
+  const report = page
+    .getByTitle("模式 REPORT", { exact: true })
+    .locator("xpath=../following-sibling::div[1]");
+  await expect(report.getByTitle("预览 items", { exact: true })).toBeVisible();
+  await expect(report.getByTitle("预览 audit", { exact: true })).toBeVisible();
+  await expect(report.getByTitle("预览 REPORT.items", { exact: true })).toHaveCount(0);
+  await expect(report.getByTitle("预览 REPORT.audit", { exact: true })).toHaveCount(0);
+  await page.getByTitle("在模式 REPORT 新建查询", { exact: true }).click();
+  await page.getByRole("button", { name: /^运行 / }).first().click();
+  await expect
+    .poll(() => page.evaluate(() => (window as any).queries))
+    .toEqual(["kb/AWS7/REPORT"]);
+});
 test("同一连接下子库与模式独立，原查询不切库，断开时统一关闭", async ({
   page,
 }) => {
