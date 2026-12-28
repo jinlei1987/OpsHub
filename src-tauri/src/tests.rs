@@ -700,6 +700,45 @@ fn edit_keeps_identity_and_isolates_secrets() {
     std::fs::remove_file(svc.db.0).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn jdbc_classpath_accepts_extended_windows_paths() {
+    let root = std::path::Path::new(r"\\?\D:\Projects\OpsHub\src-tauri\target\debug\resources");
+    let driver = std::path::Path::new(
+        r"\\?\D:\同步软件\公司\安装\Linux_Kingbase_V8R6\jdbc\jdbc-x86\kingbase8-8.6.0.jar",
+    );
+    let command = crate::adapters::java(root, Some(driver), "dev.datahub.jdbc.Bridge").unwrap();
+    let classpath = command
+        .as_std()
+        .get_args()
+        .nth(4)
+        .unwrap()
+        .to_string_lossy();
+    assert_eq!(
+        classpath,
+        r"D:\Projects\OpsHub\src-tauri\target\debug\resources\lib\*;D:\同步软件\公司\安装\Linux_Kingbase_V8R6\jdbc\jdbc-x86\kingbase8-8.6.0.jar"
+    );
+}
+
+#[test]
+fn jdbc_startup_failure_preserves_diagnostics() {
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(1);
+    #[cfg(unix)]
+    let status = std::os::unix::process::ExitStatusExt::from_raw(1);
+    let output = std::process::Output {
+        status,
+        stdout: vec![],
+        stderr: b"java.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\n".to_vec(),
+    };
+    let error = crate::adapters::parse_jdbc_output(output).unwrap_err();
+    assert!(error.contains("1"), "缺少 Java 退出码：{error}");
+    assert!(
+        error.contains("ClassNotFoundException: dev.datahub.jdbc.Bridge"),
+        "缺少 Java 错误详情：{error}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "使用包内 JDBC 和独立临时驱动目录"]
 async fn driver_cycle() {

@@ -5,7 +5,10 @@ use mongodb::{
     options::{ClientOptions, Credential, Tls, TlsOptions},
 };
 use serde_json::{json, Value};
-use std::{path::Path, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::{io::AsyncWriteExt, process::Command};
 type Result<T> = std::result::Result<T, String>;
 
@@ -39,9 +42,29 @@ pub async fn jdbc_payload(
     bridge(&svc.root, Some(&driver.file), payload).await
 }
 
+#[cfg(windows)]
+fn java_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+#[cfg(not(windows))]
+fn java_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 pub(crate) fn java(dir: &Path, file: Option<&Path>, class: &str) -> Result<Command> {
+    let dir = java_path(dir);
+    let file = file.map(java_path);
     let classpath = std::env::join_paths(
-        std::iter::once(dir.join("lib").join("*")).chain(file.map(Path::to_path_buf)),
+        std::iter::once(dir.join("lib").join("*")).chain(file.as_deref().map(Path::to_path_buf)),
     )
     .map_err(|_| "驱动路径不合法")?;
     let mut command =
@@ -66,7 +89,7 @@ pub(crate) fn java(dir: &Path, file: Option<&Path>, class: &str) -> Result<Comma
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     Ok(command)
 }
 
@@ -84,7 +107,18 @@ pub async fn bridge(dir: &Path, file: Option<&Path>, payload: Value) -> Result<V
         .wait_with_output()
         .await
         .map_err(|_| "JDBC 服务异常退出")?;
-    let value: Value = serde_json::from_slice(&out.stdout).map_err(|_| "JDBC 响应无效")?;
+    parse_jdbc_output(out)
+}
+pub(crate) fn parse_jdbc_output(out: std::process::Output) -> Result<Value> {
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let detail = detail.trim().chars().take(512).collect::<String>();
+        if detail.is_empty() {
+            format!("JDBC 响应无效（进程状态：{}）", out.status)
+        } else {
+            format!("JDBC 响应无效（进程状态：{}）：{detail}", out.status)
+        }
+    })?;
     if let Some(error) = value["error"].as_str() {
         return Err(error.into());
     }
