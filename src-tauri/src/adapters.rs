@@ -40,6 +40,19 @@ pub async fn jdbc_payload(
 }
 
 pub(crate) fn java(dir: &Path, file: Option<&Path>, class: &str) -> Result<Command> {
+    // Tauri 在 Windows 返回带长路径前缀的目录，Java 无法从该类路径展开 lib/*。
+    #[cfg(windows)]
+    let (dir, file) = (dunce::simplified(dir), file.map(dunce::simplified));
+    // ojdbc 的清单可引用同目录的可选包，禁止 JVM 隐式加载未校验的文件。
+    if let Some(jar) = file {
+        if jar
+            .with_file_name("oraclepki.jar")
+            .try_exists()
+            .map_err(|_| "无法检查驱动目录")?
+        {
+            return Err("驱动目录包含未验证的 oraclepki.jar，已阻止加载".into());
+        }
+    }
     let classpath = std::env::join_paths(
         std::iter::once(dir.join("lib").join("*")).chain(file.map(Path::to_path_buf)),
     )

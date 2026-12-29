@@ -19,8 +19,10 @@ import BastionFields from "../BastionFields.vue";
 import {
   api,
   desktop,
+  windows,
   names,
   credentialStore,
+  isXshellTarget,
   type Binding,
 } from "../../api/client";
 import { mask } from "../../api/privacy";
@@ -37,7 +39,25 @@ const error = ref(""),
   secret = ref(""),
   forget = ref(false);
 const form = ref(blank("ssh", "", "dev"));
+const rememberPlink = ref(false);
+const reusePlink = computed(() => {
+  const old = hub.editing;
+  return old?.plink && old.hasKey && old.user === form.value.user &&
+    old.bastion?.targetId === form.value.bastion?.targetId;
+});
 const mode = ref(hub.dialog);
+const copying = computed(() => hub.dialog === "copy");
+const copyPasswordFrom = computed(() => {
+  const f = form.value;
+  if (!copying.value || !f.plink || f.bastion?.source !== "tianyue-win") return;
+  const source = hub.state.assets.find((a) => a.id === hub.copySourceId);
+  if (source?.plink && source.hasKey && source.user === f.user &&
+      source.env === f.env && source.project === hub.projectScope(f.project))
+    return source.id;
+});
+const useCopiedPassword = computed(() =>
+  rememberPlink.value && !secret.value ? copyPasswordFrom.value : undefined,
+);
 const initialProject = ref("");
 function disconnectDatabase(id: string) {
   const c = ws.saved.find((c) => c.id === id);
@@ -48,7 +68,7 @@ function disconnectDatabase(id: string) {
 }
 const title = computed(() =>
   mode.value === "asset"
-    ? (form.value.id ? "编辑" : "添加") + labels[form.value.kind]
+    ? copying.value ? "复制 SSH 主机" : (form.value.id ? "编辑" : "添加") + labels[form.value.kind]
     : mode.value === "move"
       ? "移动项目资源"
       : "重命名项目",
@@ -59,6 +79,7 @@ const hosts = computed(() =>
     .filter(
       (a) =>
         a.kind === "ssh" &&
+        !a.plink &&
         a.project === hub.projectScope(form.value.project) &&
         a.env === form.value.env &&
         !!a.bastion === viaBastion.value,
@@ -77,10 +98,12 @@ watch(
   () => {
     if (!hub.dialog) {
       secret.value = "";
+      rememberPlink.value = false;
+      hub.copySourceId = "";
       return;
     }
     initialProject.value = hub.project;
-    mode.value = hub.dialog;
+    mode.value = copying.value ? "asset" : hub.dialog;
     name.value = mode.value === "rename" ? hub.title : "";
     project.value = mode.value === "move" ? "" : hub.project;
     if (hub.editing)
@@ -89,6 +112,7 @@ watch(
         ssh: hub.editing.ssh ? { ...hub.editing.ssh } : undefined,
       };
     testResult.value = "";
+    rememberPlink.value = !!(form.value.plink && form.value.hasKey) || !!copyPasswordFrom.value;
     secret.value = "";
     viaBastion.value = hub.assets.some(
       (a) => a.id === form.value.via && !!a.bastion,
@@ -118,19 +142,24 @@ const jumps = computed(() =>
     })),
 );
 const testResult = ref("");
-const authMethods = [
+const authMethods = computed(() => [
+  ...(windows && form.value.bastion?.source === "tianyue-win"
+    ? [{ value: "plink", label: "Plink · 交互登录" }]
+    : []),
   { value: "password", label: "密码" },
   { value: "key", label: "指定私钥" },
   { value: "system", label: "系统 OpenSSH · 交互登录" },
-];
+]);
 function changeAuth(mode: string) {
   const jump = form.value.ssh?.jump;
   if (mode === "system" && jump) {
     error.value = "系统 OpenSSH 不支持此跳板设置，请先明确选择直连";
     return;
   }
+  form.value.plink = mode === "plink" ? true : undefined;
+  rememberPlink.value = mode === "plink" && !!reusePlink.value;
   form.value.ssh =
-    mode === "system"
+    mode === "system" || mode === "plink"
       ? undefined
       : {
           mode: mode === "key" ? "key" : "password",
@@ -198,6 +227,11 @@ function setBastion(b?: Binding) {
   if (f.bastion?.targetId !== b?.targetId) secret.value = "";
   if (f.kind === "ssh") {
     if (b && f.ssh) f.ssh.jump = "";
+    if (b?.source === "tianyue-win" && windows && !f.id && f.bastion?.source !== b.source) {
+      changeAuth("plink");
+    } else if (f.plink && b?.source !== "tianyue-win") {
+      changeAuth("password");
+    }
     f.host = b ? "127.0.0.1" : "";
     f.port = b ? 0 : 22;
   } else if (!b || !f.bastion || b.service !== f.bastion.service) {
@@ -277,16 +311,20 @@ async function submit() {
         throw Error("请选择通过堡垒机连接的 SSH 主机");
       asset.name = asset.name.trim();
       asset.endpoint = asset.endpoint.trim();
+      if (asset.plink && rememberPlink.value && !secret.value && !reusePlink.value && !useCopiedPassword.value)
+        throw Error("请为当前天玥会话和账号输入 SSH 密码");
       const id = await api<string>("asset_save", {
         asset,
-        secret: secret.value,
-        forget: forget.value,
+        copyPasswordFrom: useCopiedPassword.value,
+        secret: asset.plink && !rememberPlink.value ? "" : secret.value,
+        forget: asset.plink ? !rememberPlink.value : forget.value,
       });
       secret.value = "";
       await ws.inventory();
       const a = hub.state.assets.find((v) => v.id === id);
-      if (a) hub.open(a);
-      else throw Error("资源已保存，请刷新列表");
+      if (!a) throw Error("资源已保存，请刷新列表");
+      if (a.plink) hub.openTerminal(a);
+      else hub.open(a);
     } else {
       const { id } = await api<ProjectSaveResult>("project_save", {
         id: hub.project,
@@ -311,7 +349,7 @@ async function submit() {
     :keyboard="!hub.projectPrompt"
     :ok-button-props="{ disabled: !validProject || !!hub.projectPrompt }"
     :confirm-loading="pending"
-    :ok-text="mode === 'move' ? '确认移动' : '保存'"
+    :ok-text="mode === 'move' ? '确认移动' : mode === 'asset' && form.plink ? '保存并打开终端' : '保存'"
     :closable="!pending"
     :mask-closable="false"
     :cancel-button-props="{ disabled: pending }"
@@ -370,8 +408,19 @@ async function submit() {
           @update:model-value="setBastion"
         />
         <template v-if="form.kind === 'ssh'"
-          ><SshImport
-            v-if="!form.id"
+          ><small v-if="copying" class="wide">
+            <template v-if="useCopiedPassword">
+              请核对天玥会话。保存后将用原主机的密码登录所选主机，副本密码独立加密保存。
+            </template>
+            <template v-else-if="form.plink && rememberPlink && !secret">
+              仅同项目、同环境、同账号可沿用原密码。请为副本输入 SSH 密码。
+            </template>
+            <template v-else>
+              不复制原密码、私钥和主机指纹。{{ form.bastion ? "请核对堡垒机服务。" : "请核对主机地址和账号。" }}
+            </template>
+          </small>
+          <SshImport
+            v-else-if="!form.id"
             :project="form.project"
             :env="form.env"
             @done="hub.dialog = ''"
@@ -407,7 +456,7 @@ async function submit() {
             >认证方式<a-select
               aria-label="认证方式"
               :options="authMethods"
-              :value="form.ssh?.mode || 'system'"
+              :value="form.plink ? 'plink' : form.ssh?.mode || 'system'"
               @change="(v) => changeAuth(String(v))"
           /></label>
           <label v-if="form.ssh?.mode === 'key'"
@@ -420,7 +469,7 @@ async function submit() {
               /><a-button @click="pickKey">选择私钥</a-button>
             </div>
           </label>
-          <label :class="{ wide: !form.ssh }"
+          <label :class="{ wide: !form.ssh && !rememberPlink }"
             >用户名<a-input
               aria-label="SSH 用户名"
               v-model:value="form.user"
@@ -455,7 +504,27 @@ async function submit() {
               >不沿用原口令</a-checkbox
             >
           </template>
-          <div class="wide op-line">
+          <template v-if="form.plink">
+            <label v-if="rememberPlink">
+              登录密码
+              <a-input-password
+                aria-label="Plink 登录密码"
+                autocomplete="new-password"
+                v-model:value="secret"
+                :placeholder="copyPasswordFrom ? '留空沿用原主机密码' : reusePlink ? '留空沿用已保存密码' : '请输入 SSH 密码'"
+              />
+            </label>
+            <a-checkbox class="wide" v-model:checked="rememberPlink" @change="secret = ''">
+              记住密码并自动登录（{{ credentialStore }}）
+            </a-checkbox>
+            <small class="wide">
+              保持原会话在线。首次连接或指纹变化时，请核实后再确认。
+              {{ !rememberPlink ? "在终端中手动输入密码。" : isXshellTarget(form.bastion)
+                ? "同一目标换端口后沿用已保存的密码。"
+                : "只绑定当前会话。旧版 Xshell 主机可在下次连接时核对并升级绑定。" }}
+            </small>
+          </template>
+          <div v-else class="wide op-line">
             <a-button :disabled="!validProject" @click="testHost"
               >测试连接</a-button
             >
@@ -468,7 +537,7 @@ async function submit() {
           </div>
           <small
             class="wide"
-            v-if="hub.editing?.hasKey && (!form.ssh?.remember || forget)"
+            v-if="hub.editing?.hasKey && (form.plink ? !rememberPlink : !form.ssh?.remember || forget)"
             >保存后会移除原有 SSH 凭据。</small
           >
         </template>

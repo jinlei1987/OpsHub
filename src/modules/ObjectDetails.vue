@@ -44,6 +44,7 @@ const conn = ref<Connection>(),
 const tableNote = ref("");
 const section = ref("字段");
 const mysql = computed(() => conn.value?.profile.kind === "mysql");
+const oracle = computed(() => conn.value?.profile.kind === "oracle");
 function quote(s: string) {
   const q = mysql.value ? String.fromCharCode(96) : '"';
   return q + s.replaceAll(q, q + q) + q;
@@ -55,7 +56,7 @@ const select = computed(
     (meta.value?.fields.map((f) => quote(f.name)).join(", ") || "*") +
     "\nFROM " +
     object.value +
-    "\nLIMIT 100;",
+    (oracle.value ? "\nWHERE ROWNUM <= 100;" : "\nLIMIT 100;"),
 );
 let epoch = 0;
 async function show(c: Connection, o: string, action = "字段") {
@@ -469,7 +470,7 @@ const ddl = computed(() => {
       <div v-if="pending">正在读取结构…</div>
       <div v-else-if="error" class="failure">{{ error }}</div>
       <template v-else>
-        <nav v-if="name">
+        <nav v-if="name && !oracle">
           <button
             v-for="s in [
               '字段',

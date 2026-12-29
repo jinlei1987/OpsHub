@@ -49,7 +49,12 @@ pub(crate) fn export(
                 .and_then(|a| a.ssh.as_ref())
                 .is_some_and(|s| s.mode == "key");
             let password = match (&secrets, member.secret()) {
-                (Some(source), Some((service, id))) if !private => source.load(service, id)?,
+                // 天玥本机转发不能迁移到其他机器，凭据也不随项目导出。
+                (Some(source), Some((service, id)))
+                    if !private && !member.asset.as_ref().is_some_and(|a| a.plink) =>
+                {
+                    source.load(service, id)?
+                }
                 _ => None,
             };
             if let Some(config) = member.profile {

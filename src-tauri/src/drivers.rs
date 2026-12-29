@@ -110,6 +110,8 @@ fn verify(file: &Path, id: &str) -> Result<Vec<u8>> {
 }
 async fn metadata(root: &Path, file: &Path) -> Result<Value> {
     // 不传自定义类路径，也不向检查进程传入任何连接凭据。
+    #[cfg(windows)]
+    let file = dunce::simplified(file);
     let request = json!({"action":"inspect","file":file.to_str().ok_or(IO)?});
     tokio::time::timeout(Duration::from_secs(10), bridge(root, None, request))
         .await
@@ -292,7 +294,8 @@ impl Service {
     }
 }
 async fn probe(root: &Path, kind: &str, driver: &Selected) -> Result<Value> {
-    let req = json!({"action":"driver","driverClass":driver.class,"profile":{"kind":kind,"host":"localhost","port":1234,"database":"example","server":"instance"}});
+    let server = if kind == "oracle" { "service" } else { "instance" };
+    let req = json!({"action":"driver","driverClass":driver.class,"profile":{"kind":kind,"host":"localhost","port":1234,"database":"example","server":server}});
     let response = tokio::time::timeout(
         Duration::from_secs(12),
         bridge(root, Some(&driver.file), req),
@@ -327,6 +330,68 @@ pub fn on_drop(window: &tauri::Window, event: &tauri::WindowEvent) {
 #[tauri::command]
 pub async fn driver_list(kind: String, service: State<'_, Service>) -> Result<Value> {
     service.list_drivers(&kind).await
+}
+#[tauri::command]
+pub async fn driver_scan(
+    app: tauri::AppHandle,
+    kind: String,
+    service: State<'_, Service>,
+) -> Result<Option<Value>> {
+    validate_kind(&kind)?;
+    let (prefix, classes): (&str, &[&str]) = match kind.as_str() {
+        "oracle" => ("ojdbc", &["oracle.jdbc.OracleDriver", "oracle.jdbc.driver.OracleDriver"]),
+        "mysql" => ("mysql-connector", &["com.mysql.cj.jdbc.Driver", "com.mysql.jdbc.Driver"]),
+        "postgres" => ("postgresql", &["org.postgresql.Driver"]),
+        "dm" => ("dmjdbc", &["dm.jdbc.driver.DmDriver"]),
+        "kingbase" => ("kingbase", &["com.kingbase8.Driver"]),
+        "gbase8a" => ("gbase", &["com.gbase.jdbc.Driver"]),
+        "gbase8s" => ("jdbc", &["com.gbasedbt.jdbc.Driver"]),
+        "gbase8c" => ("gbase8c", &["com.gbase8c.Driver"]),
+        _ => return Err("不支持此驱动".into()),
+    };
+    let mut dirs = Vec::new();
+    if kind == "oracle" {
+        if let Some(home) = std::env::var_os("ORACLE_HOME") {
+            dirs.push(PathBuf::from(home).join("jdbc/lib"));
+        }
+        if let Ok(home) = app.path().home_dir() {
+            let repo = home.join(".m2/repository/com/oracle/database/jdbc");
+            for artifact in ["ojdbc11", "ojdbc8", "ojdbc17"] {
+                if let Ok(versions) = fs::read_dir(repo.join(artifact)) {
+                    dirs.extend(versions.flatten().take(32).map(|v| v.path()));
+                }
+            }
+        }
+    }
+    if let Ok(downloads) = app.path().download_dir() {
+        dirs.push(downloads);
+    }
+    let mut jars = Vec::new();
+    for dir in dirs.into_iter().filter(|d| d.is_absolute()) {
+        let Ok(files) = fs::read_dir(dir) else { continue };
+        for entry in files.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with(prefix)
+                && name.ends_with(".jar")
+                && !name.ends_with("-sources.jar")
+                && !name.ends_with("-javadoc.jar")
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                jars.push(entry.path());
+            }
+        }
+    }
+    jars.sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
+    // 扫描只预检，不把外部 JAR 放到 JVM 类路径。确认后复用原导入流程核对摘要。
+    for file in jars.into_iter().take(8) {
+        if let Ok(mut candidate) = service.inspect_driver(&kind, file.clone()).await {
+            if candidate["info"]["driverClass"].as_str().is_some_and(|c| classes.contains(&c)) {
+                candidate["file"] = json!(file);
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
 }
 #[tauri::command]
 pub async fn driver_inspect(

@@ -350,6 +350,20 @@ async function open(page: Page, name = "应用节点") {
 }
 const calls = (page: Page) =>
   page.evaluate(() => (window as any).actions as string[]);
+test("概览复制 SSH 主机保留地址和环境，取消不保存或连接", async ({ page }) => {
+  const row = page.locator(".op-row").filter({ hasText: "另一环境" });
+  await row.getByTitle("复制主机").click();
+  const modal = page.locator(".ant-modal:visible");
+  await expect(modal.getByLabel("资源名称")).toHaveValue("另一环境 副本");
+  await expect(modal.getByLabel("SSH 主机地址")).toHaveValue("server2.invalid");
+  await expect(modal.getByLabel("SSH 用户名")).toHaveValue("tester");
+  await expect(modal).toContainText("生产环境");
+  await expect(modal.getByPlaceholder("请输入 SSH 密码")).toHaveValue("");
+  await modal.getByLabel("SSH 主机地址").fill("new.invalid");
+  await modal.getByRole("button", { name: /取\s*消/ }).click();
+  await expect(row).toContainText("server2.invalid");
+  expect(await calls(page)).toEqual([]);
+});
 test("SSH 表单可测试密码、选择私钥，改目标后清空密码", async ({ page }) => {
   await page.getByRole("button", { name: "添加SSH 主机" }).first().click();
   await page.getByLabel("资源名称").fill("演示主机");

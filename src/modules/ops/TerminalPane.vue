@@ -22,7 +22,7 @@ import {
   ChevronDown,
 } from "lucide-vue-next";
 import { mask } from "../../api/privacy";
-import { api, names } from "../../api/client";
+import { api, names, isXshellTarget, type Binding } from "../../api/client";
 import { copyText } from "../../api/clipboard";
 import ContextMenu from "../ContextMenu.vue";
 import { useOps, type Asset } from "../../stores/ops";
@@ -216,7 +216,42 @@ function finish(session: string, broken = false) {
     }, delay * 1000);
   }
 }
+let watchGeneration = 0;
+// 只等已绑定主机的新会话。轮询仅查询本机映射，不向原端口重试密码。
+function waitForXshell(binding: Binding, previous: string) {
+  if (disposed || !props.asset.hasKey || !props.asset.plink || !isXshellTarget(binding)) return;
+  const generation = ++watchGeneration;
+  const host = props.asset.id;
+  const deadline = Date.now() + 600000;
+  const current = () => !disposed && generation === watchGeneration && waiting.value && host === props.asset.id;
+  waiting.value = true;
+  state.value = "等待天玥新会话";
+  term?.writeln("\r\n[请在天玥重新打开同一主机的 Xshell。10 分钟内识别到新会话后自动登录，可随时取消。]");
+  const poll = async () => {
+    if (!current()) return;
+    if (Date.now() >= deadline) {
+      disconnect();
+      return;
+    }
+    if (props.visible && props.active) {
+      const rows = await api<{ binding: Binding }[]>("bastion_sessions", {
+        source: binding.source, kind: "ssh",
+      }).catch(() => []);
+      if (!current()) return;
+      const matches = rows.filter(({ binding: b }) => b.targetId === binding.targetId
+        && b.gateway === binding.gateway && b.asset === binding.asset);
+      if (matches.length === 1 && matches[0].binding.session !== previous && props.visible && props.active) {
+        waiting.value = false;
+        void start(true);
+        return;
+      }
+    }
+    retry = setTimeout(poll, 3000);
+  };
+  retry = setTimeout(poll, 3000);
+}
 function disconnect() {
+  watchGeneration++;
   clearTimeout(retry);
   waiting.value = false;
   tries = 0;
@@ -297,18 +332,40 @@ async function start(automatic = false) {
       });
     } else {
       const output = new Channel<number[]>();
+      let tail = "";
+      let ended = false;
+      let route: Binding | null | undefined;
+      const onEnd = () => {
+        if (session !== id.value) return;
+        finish(session);
+        if (!/FATAL ERROR:\s*(Remote side unexpectedly closed|Network error:|Software caused connection abort|Server unexpectedly closed)/i.test(tail)) return;
+        if (route) waitForXshell(route, route.session);
+        else term?.writeln("\r\n[天玥连接已断开，请核对原会话和转发状态，再连接 SSH。]");
+      };
       output.onmessage = (b) => {
         if (session !== id.value) return;
-        if (b.length) term?.write(new Uint8Array(b));
-        else finish(session);
+        if (b.length) {
+          const bytes = new Uint8Array(b);
+          if (props.asset.plink)
+            tail = (tail + new TextDecoder().decode(bytes.slice(-512))).slice(-512);
+          term?.write(bytes);
+          return;
+        }
+        ended = true;
+        if (route !== undefined) onEnd();
       };
-      await api("ssh_open", {
+      route = (await api<Binding | null>("ssh_open", {
         id: props.asset.id,
         session,
         cols: term.cols,
         rows: term.rows,
         output,
-      });
+      })) ?? null;
+      if (route && session === id.value) {
+        const saved = hub.state.assets.find((a) => a.id === props.asset.id);
+        if (saved) saved.bastion = route;
+      }
+      if (ended) onEnd();
     }
     if (session !== id.value) {
       close(session);
@@ -318,7 +375,9 @@ async function start(automatic = false) {
     // 登录、指纹确认期间窗口可能已经变形，补发最新的尺寸。
     if (term.cols !== initial[0] || term.rows !== initial[1])
       sendSize(term.cols, term.rows);
-    state.value = auth ? "已连接" : "交互会话";
+    state.value = auth ? "已连接" : props.asset.plink
+      ? props.asset.hasKey ? "Plink · 自动登录" : "Plink · 手动登录"
+      : "交互会话";
     if (auth && !props.docker) {
       hub.shells.push({
         tabKey: props.tabKey,
@@ -335,6 +394,8 @@ async function start(automatic = false) {
     if (session !== id.value) return;
     term.writeln(String(e));
     finish(session, automatic && /网络超时|无法连接 SSH 主机/.test(String(e)));
+    if (!automatic && props.asset.bastion && /未识别到天玥 SSH 会话|堡垒机转发已失效/.test(String(e)))
+      waitForXshell(props.asset.bastion, "");
   }
 }
 function remove() {
@@ -503,7 +564,7 @@ defineExpose({ changeDirectory, find, connect, disconnect });
           class="op-loader"
           aria-hidden="true"
         />
-        <i v-else-if="ready" class="connected-dot" />
+        <i v-else-if="ready && !asset.plink" class="connected-dot" />
         <span>{{ state }}</span>
       </small>
       <span v-if="!split" class="spacer" />

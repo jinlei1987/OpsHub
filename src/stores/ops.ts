@@ -2,7 +2,7 @@ import { parentId } from "../api/database-scope";
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { Modal, message } from "ant-design-vue";
-import { names, targetLabel, type Binding } from "../api/client";
+import { emptyBinding, names, targetLabel, type Binding } from "../api/client";
 import { TerminalSquare, Boxes, Bot } from "lucide-vue-next";
 
 // 表单显式选择内置项目，空值仍表示尚未选择。资源树沿用原有的空归属。
@@ -14,6 +14,7 @@ export const icons = { ssh: TerminalSquare, docker: Boxes, model: Bot };
 export type Kind = keyof typeof labels;
 export interface Asset {
   bastion?: Binding;
+  plink?: boolean;
   id: string;
   project: string;
   env: string;
@@ -173,8 +174,9 @@ export const useOps = defineStore("ops", () => {
     commandTarget = ref<{ session: string; command: string }>();
   const diagnosticTarget = ref(""),
     logTarget = ref<{ engine: string; ids: string[] }>();
-  const dialog = ref<"rename" | "move" | "asset" | "">("");
+  const dialog = ref<"rename" | "move" | "asset" | "copy" | "">("");
   const editing = ref<Asset>(),
+    copySourceId = ref(""),
     moving = ref("");
   function overview(id = project.value) {
     project.value = id;
@@ -343,6 +345,24 @@ export const useOps = defineStore("ops", () => {
       : blank(kind, kind === "model" ? "" : defaultProject.value, env);
     dialog.value = "asset";
   }
+  function copyHost(a: Asset) {
+    if (a.kind !== "ssh") return;
+    // 源主机 ID 仅供复制表单使用，不写入新资源。
+    copySourceId.value = a.id;
+    const draft = blank("ssh", a.project || DEMO_PROJECT_ID, a.env);
+    draft.name = a.name.slice(0, 61).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
+    draft.host = a.host;
+    draft.port = a.port;
+    draft.user = a.user;
+    draft.plink = a.plink;
+    if (a.bastion) draft.bastion = emptyBinding(a.bastion.source);
+    if (a.ssh) {
+      const { mode, remember, reconnect, jump } = a.ssh;
+      draft.ssh = { mode, remember, reconnect, jump, keyPath: "" };
+    } else draft.ssh = undefined;
+    editing.value = draft;
+    dialog.value = "copy";
+  }
   function describe(a: Asset): string {
     if (a.kind === "ssh") return a.user + "@" + targetLabel(a);
     if (a.kind === "docker")
@@ -405,6 +425,7 @@ export const useOps = defineStore("ops", () => {
     selected,
     dialog,
     editing,
+    copySourceId,
     moving,
     overview,
     open,
@@ -418,6 +439,7 @@ export const useOps = defineStore("ops", () => {
     close,
     database,
     edit,
+    copyHost,
     describe,
     caption,
     move,

@@ -6,7 +6,7 @@ import {
   Select as ASelect,
   message,
 } from "ant-design-vue";
-import { Upload, CheckCircle2 } from "lucide-vue-next";
+import { Upload, CheckCircle2, ScanSearch } from "lucide-vue-next";
 import { api, desktop, engines, type Kind } from "../api/client";
 
 type Driver = {
@@ -120,6 +120,34 @@ function inspect(dropped = false) {
         kind: props.kind,
         dropped,
       })) ?? undefined;
+  });
+}
+function scan() {
+  void run(async () => {
+    const kind = props.kind;
+    const data = await api<Catalog>("driver_list", { kind });
+    if (disposed) return;
+    catalog.value = data;
+    const available = data.items.filter((d) => !d.missing);
+    const ids = new Set([selected.value, data.defaultId, "", ...available.map((d) => d.id)]);
+    let failure = "";
+    for (const id of ids) {
+      if (disposed) return;
+      if (id === undefined || !available.some((d) => d.id === id)) continue;
+      try {
+        const result = await api<{ driver: string }>("driver_test", { kind, id });
+        if (disposed) return;
+        choose(id);
+        message.success("已加载并选用 " + result.driver);
+        return;
+      } catch (e) {
+        failure = String(e);
+      }
+    }
+    if (disposed) return;
+    candidate.value = (await api<Candidate | null>("driver_scan", { kind })) ?? undefined;
+    if (!candidate.value)
+      error.value = failure || "未找到匹配的驱动，请选择或拖入厂商提供的 JAR。";
   });
 }
 function trust() {
@@ -248,6 +276,12 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else>
+        <div class="scan">
+          <a-button :loading="busy" :disabled="busy" @click="scan">
+            <template #icon><ScanSearch /></template>自动扫描
+          </a-button>
+          <small>自动加载内置或已信任的驱动。未找到时检查下载目录{{ kind === "oracle" ? "、Oracle 客户端和本地 Maven 仓库" : "" }}，首次导入需确认。</small>
+        </div>
         <button class="dropzone" :disabled="busy" @click="inspect()">
           <Upload />{{ busy ? "正在处理…" : "选择或拖入 JDBC 驱动包"
           }}<small>单个独立 JAR，最多 64 MiB</small>
@@ -316,7 +350,7 @@ onUnmounted(() => {
             </div>
           </article>
         </div>
-        <span v-if="!catalog.items.length && !busy" class="muted"
+        <span v-if="!catalog.items.length && !busy && !error" class="muted"
           >尚未安装此数据库的驱动</span
         >
       </template>
@@ -346,10 +380,15 @@ onUnmounted(() => {
   width: 100%;
 }
 .entry strong,
+.scan,
 .dropzone {
   display: flex;
   align-items: center;
   gap: var(--gap);
+}
+.scan small {
+  color: var(--secondary);
+  line-height: 1.6;
 }
 .manager,
 .entry,

@@ -555,6 +555,7 @@ fn main() {
             ops::ssh::ssh_resize,
             ops::ssh::ssh_close,
             drivers::driver_list,
+            drivers::driver_scan,
             drivers::driver_inspect,
             drivers::driver_import,
             drivers::driver_test,

@@ -73,7 +73,11 @@ test.beforeEach(async ({ page }) => {
               return;
             case "driver_test":
               if (args.id === custom.id) return { driver: "Connector/J" };
+              if (args.kind === "oracle" && args.id === "")
+                return { driver: "oracle.jdbc.OracleDriver" };
               break;
+            case "driver_scan":
+              return { token: "fixture", info: custom, file: "scanned.jar" };
             case "update_connection":
               if (
                 args.id !== "p" ||
@@ -95,6 +99,27 @@ test.beforeEach(async ({ page }) => {
   });
   await page.goto("/");
   await expect(page.getByTitle("订单库")).toBeVisible();
+});
+
+test("Oracle 扫描自动选用可加载的驱动，首次发现外部包要确认", async ({ page }) => {
+  await page.getByTitle("新建连接", { exact: true }).first().click();
+  await page.locator(".kinds").getByText("Oracle", { exact: true }).click();
+  await expect(page.getByRole("spinbutton", { name: /端口/ })).toHaveValue("1521");
+  await expect(page.getByPlaceholder("例如 ORCLPDB1")).toBeVisible();
+  await page.getByText("服务名 (Service Name)", { exact: true }).click();
+  await page.locator(".ant-select-item-option:visible").getByText("SID", { exact: true }).click();
+  await expect(page.getByPlaceholder("例如 ORCL", { exact: true })).toBeVisible();
+  const manage = () => page.getByRole("button", { name: "管理驱动" }).click();
+  await manage();
+  await page.getByText("自动扫描").click();
+  await expect(page.getByText("已加载并选用 oracle.jdbc.OracleDriver")).toBeVisible();
+  await page.getByText("使用此版本").click();
+  await page.getByText("GBase 8a", { exact: true }).click();
+  await manage();
+  await page.getByText("自动扫描").click();
+  await expect(page.locator(".manager")).toContainText("scanned.jar");
+  await expect(page.getByText("信任并加载")).toBeVisible();
+  await expect(page.getByText("创建并连接")).toBeDisabled();
 });
 
 test("预检、取消、拖入确认、测试、设默认和移除本机版本", async ({ page }) => {

@@ -268,6 +268,9 @@ function objectMenu(e: MouseEvent, c: Connection, o: string) {
       disabled: !relational(c) || kind !== "table",
       run: () => ws.preview(c, o, true),
     },
+    ...(typeOf(c) === "oracle"
+      ? [{ label: "查看字段", run: () => details.value?.show(c, o) }]
+      : []),
     ...(relational(c)
       ? [
           ...(kind === "table"
@@ -402,7 +405,7 @@ const groups = computed(() =>
     .filter((g) => g.count),
 );
 const hasServerField = computed(() =>
-  ["mongo", "gbase8s"].includes(form.value.kind),
+  ["mongo", "gbase8s", "oracle"].includes(form.value.kind),
 );
 const editing = ref<Connection>(),
   copying = ref(false),
@@ -738,6 +741,11 @@ async function save(test = false, confirmedId?: string) {
     return;
   }
   if (pending.value || !available.value) return;
+  if (form.value.kind === "oracle" && !form.value.database.trim()) {
+    good.value = false;
+    hint.value = form.value.server === "sid" ? "请填写 SID" : "请填写服务名";
+    return;
+  }
   if (changedTarget.value && !pass.value) {
     good.value = false;
     hint.value = "目标、账号、驱动或 TLS 已变化，请重新输入密码";
@@ -1441,6 +1449,10 @@ defineExpose({ newConnection });
                                 run: () => hub.openTerminal(a),
                               },
                               {
+                                label: '复制主机',
+                                run: () => hub.copyHost(a),
+                              },
+                              {
                                 label: '管理 Docker',
                                 run: () => hub.dockerFor(a),
                               },
@@ -1566,7 +1578,24 @@ defineExpose({ newConnection });
           :max="65535"
           :precision="0"
       /></label>
-      <label :class="{ 'field-wide': !hasServerField && !jdbc }"
+      <template v-if="form.kind === 'oracle'">
+        <label>连接方式
+          <a-select
+            v-model:value="form.server"
+            :options="[
+              { value: 'service', label: '服务名 (Service Name)' },
+              { value: 'sid', label: 'SID' },
+            ]"
+          />
+        </label>
+        <label>{{ form.server === "sid" ? "SID" : "服务名" }}
+          <a-input
+            v-model:value="form.database"
+            :placeholder="form.server === 'sid' ? '例如 ORCL' : '例如 ORCLPDB1'"
+          />
+        </label>
+      </template>
+      <label v-else :class="{ 'field-wide': !hasServerField && !jdbc }"
         >{{
           form.kind === "dm"
             ? "模式（可选）"
@@ -1575,7 +1604,7 @@ defineExpose({ newConnection });
               : "数据库"
         }}<a-input v-model:value="form.database"
       /></label>
-      <label v-if="hasServerField"
+      <label v-if="hasServerField && form.kind !== 'oracle'"
         >{{ form.kind === "mongo" ? "认证库" : "实例名"
         }}<a-input
           v-model:value="form.server"
@@ -1608,7 +1637,7 @@ defineExpose({ newConnection });
           :visibility-toggle="false"
       /></label>
     </fieldset>
-    <a-checkbox :disabled="pending" v-model:checked="form.readOnly"
+    <a-checkbox :disabled="pending || form.kind === 'oracle'" v-model:checked="form.readOnly"
       >只读保护（禁止通过此连接写入）</a-checkbox
     >
     <div class="security">

@@ -39,6 +39,15 @@ record Target(
         return switch (kind) {
             case "mysql" -> "jdbc:mysql://" + endpoint;
             case "postgres" -> "jdbc:postgresql://" + endpoint;
+            case "oracle" -> {
+                if (!database.matches("[A-Za-z0-9_.$-]{1,128}"))
+                    throw new IllegalArgumentException("请检查 Oracle 服务名或 SID");
+                yield switch (server) {
+                    case "service" -> "jdbc:oracle:thin:@//" + endpoint;
+                    case "sid" -> "jdbc:oracle:thin:@" + host + ":" + port + ":" + database;
+                    default -> throw new IllegalArgumentException("请选择 Oracle 服务名或 SID");
+                };
+            }
             case "dm" -> "jdbc:dm://" + host + ":" + port;
             case "kingbase" -> "jdbc:kingbase8://" + endpoint;
             case "gbase8a" -> "jdbc:gbase://" + endpoint;
@@ -72,6 +81,9 @@ record Target(
             props.setProperty("socketTimeout", "18");
         } else if (tls) {
             throw new IllegalArgumentException("此驱动尚未接入证书验证");
+        } else if (kind.equals("oracle")) {
+            props.setProperty("oracle.net.CONNECT_TIMEOUT", "5000");
+            props.setProperty("oracle.jdbc.ReadTimeout", "18000");
         }
         DriverManager.setLoginTimeout(6);
         Connection connection = DriverManager.getConnection(url(), props);

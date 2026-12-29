@@ -22,8 +22,8 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub driver_id: String,
 }
-pub const JDBC: [&str; 7] = [
-    "mysql", "postgres", "dm", "kingbase", "gbase8a", "gbase8s", "gbase8c",
+pub const JDBC: [&str; 8] = [
+    "mysql", "postgres", "oracle", "dm", "kingbase", "gbase8a", "gbase8s", "gbase8c",
 ];
 impl Profile {
     pub fn writable(&self) -> Result<(), String> {
@@ -42,6 +42,17 @@ impl Profile {
         }
     }
     pub fn validate(&self) -> Result<(), String> {
+        if self.kind == "oracle" {
+            if !self.read_only || self.tls {
+                return Err("Oracle 仅支持只读连接，暂不支持 TCPS".into());
+            }
+            if !matches!(self.server.as_str(), "service" | "sid")
+                || self.database.is_empty()
+                || !self.database.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.$-".contains(&b))
+            {
+                return Err("请检查 Oracle 服务名或 SID".into());
+            }
+        }
         if let Some(b) = &self.bastion {
             b.validate(&self.kind)?;
             if self.host != crate::bastion::LOOPBACK || self.port != 0 {

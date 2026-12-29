@@ -9,6 +9,7 @@ const cwd = process.env.DATAHUB_TEST_RESOURCES || "src-tauri/resources";
 for (const kind of [
   "mysql",
   "postgres",
+  "oracle",
   "dm",
   "kingbase",
   "gbase8a",
@@ -45,29 +46,32 @@ for (const kind of [
         info.driverClass && info.name && info.version,
         inspected.stdout,
       );
-      const profile = {
-        kind,
-        host: "127.0.0.1",
-        port: 1234,
-        server: "instance",
-        database: "example",
-      };
-      const { stdout, status } = spawnSync(
-        java,
-        [
-          "-cp",
-          "lib/*" + delimiter + "drivers/" + kind + "/*",
-          "dev.datahub.jdbc.Bridge",
-        ],
-        {
-          cwd,
-          input: JSON.stringify({ action: "driver", profile }),
-          encoding: "utf8",
-          timeout: 10000,
-        },
-      );
-      assert.equal(status, 0);
-      assert.ok(JSON.parse(stdout).driver, stdout);
+      function probe(server, database) {
+        const profile = { kind, host: "127.0.0.1", port: 1234, server, database };
+        const { stdout, status, error } = spawnSync(
+          java,
+          ["-cp", "lib/*" + delimiter + dir + "/*", "dev.datahub.jdbc.Bridge"],
+          {
+            cwd,
+            input: JSON.stringify({ action: "driver", profile }),
+            encoding: "utf8",
+            timeout: 10000,
+          },
+        );
+        assert.equal(status, 0, error?.message);
+        return JSON.parse(stdout);
+      }
+      if (kind === "oracle") {
+        assert.equal(info.driverClass, "oracle.jdbc.OracleDriver");
+        assert.ok(probe("sid", "ORCL").driver);
+        assert.ok(probe("service", "orcl.example.com").driver);
+        assert.ok(probe("sid", "").error);
+        assert.ok(probe("service", "orcl?x=1").error);
+        assert.ok(probe("bad", "ORCL").error);
+      } else {
+        const result = probe("instance", "example");
+        assert.ok(result.driver, result.error);
+      }
     },
   );
 }

@@ -1188,7 +1188,7 @@ export const useWorkspace = defineStore("workspace", () => {
       .map((n) => quote + n.replaceAll(quote, quote + quote) + quote)
       .join(".");
     let sql = "SELECT * FROM " + identifier + " LIMIT 100;";
-    if (type === "dm")
+    if (type === "dm" || type === "oracle")
       sql = "SELECT * FROM " + identifier + " WHERE ROWNUM <= 100;";
     if (type === "gbase8s") sql = "SELECT FIRST 100 * FROM " + identifier + ";";
     if (type === "mongo") sql = object + "\n{}";

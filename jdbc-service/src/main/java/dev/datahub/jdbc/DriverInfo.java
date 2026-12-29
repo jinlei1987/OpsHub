@@ -38,8 +38,11 @@ final class DriverInfo {
                                     new ByteArrayInputStream(
                                             manifest.getBytes(StandardCharsets.UTF_8)))
                             .getMainAttributes();
-            if (!Objects.toString(attrs.getValue("Class-Path"), "").isBlank()
-                    || !standaloneIndex(jar))
+            String classPath = Objects.toString(attrs.getValue("Class-Path"), "").strip();
+            // Thin 密码连接不需要 Wallet。启动 JVM 前还会检查驱动目录。
+            boolean optionalPki = classPath.equals("oraclepki.jar")
+                    && jar.getEntry("oracle/jdbc/OracleDriver.class") != null;
+            if ((!classPath.isEmpty() && !optionalPki) || !standaloneIndex(jar))
                 throw new IllegalArgumentException("驱动声明了外部依赖，请选择独立 JDBC 驱动包");
             var providers =
                     read(jar, jar.getJarEntry(SERVICE))
@@ -54,6 +57,7 @@ final class DriverInfo {
                                         "com.mysql.cj.jdbc.Driver",
                                         "com.mysql.jdbc.Driver",
                                         "org.postgresql.Driver",
+                                        "oracle.jdbc.OracleDriver",
                                         "dm.jdbc.driver.DmDriver",
                                         "com.kingbase8.Driver",
                                         "com.gbasedbt.jdbc.Driver",
@@ -66,6 +70,8 @@ final class DriverInfo {
             }
             if (providers.size() != 1) throw new IllegalArgumentException("请选择只包含一个 JDBC 驱动的 JAR");
             var driver = providers.get(0);
+            if (optionalPki && !driver.equals("oracle.jdbc.OracleDriver"))
+                throw new IllegalArgumentException("Oracle 驱动类与清单不匹配");
             if (!driver.matches("[a-zA-Z_$][a-zA-Z0-9_.$]{0,199}")
                     || jar.getEntry(driver.replace('.', '/') + ".class") == null)
                 throw new IllegalArgumentException("找不到声明的 JDBC 驱动类");

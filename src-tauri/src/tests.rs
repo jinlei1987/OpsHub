@@ -38,6 +38,29 @@ pub(crate) fn service() -> Service {
     }
 }
 #[test]
+fn oracle_profile() {
+    let mut p = profile("oracle", 1521);
+    p.server = "service".into();
+    p.database = "orcl.example.com".into();
+    assert!(p.validate().is_err());
+    p.read_only = true;
+    assert!(p.validate().is_ok());
+    p.server = "sid".into();
+    p.database = "ORCL".into();
+    assert!(p.validate().is_ok());
+    p.server = "unknown".into();
+    assert!(p.validate().is_err());
+    p.server = "service".into();
+    for invalid in ["", "ORCL?x=1", "a/b", "orcl:1521", "(SID=orcl)"] {
+        p.database = invalid.into();
+        assert!(p.validate().is_err());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let driver = temp.path().join("oracle.jar");
+    std::fs::write(temp.path().join("oraclepki.jar"), []).unwrap();
+    assert!(adapters::java(temp.path(), Some(&driver), "test").is_err());
+}
+#[test]
 fn validate_inputs() {
     let mut p = profile("mysql", 3306);
     assert!(p.validate().is_ok());
@@ -704,6 +727,7 @@ fn edit_keeps_identity_and_isolates_secrets() {
 #[ignore = "使用包内 JDBC 和独立临时驱动目录"]
 async fn driver_cycle() {
     let mut svc = service();
+    svc.root = svc.root.canonicalize().unwrap();
     let temp = env::temp_dir().join(format!("dh-driver-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&temp).unwrap();
     svc.db.0 = temp.join("workspace.sqlite");

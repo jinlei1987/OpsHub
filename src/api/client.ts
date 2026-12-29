@@ -11,6 +11,7 @@ export const shortcut = (text: string) =>
 export const engines = {
   mysql: ["MySQL", 3306, ""],
   postgres: ["PostgreSQL", 5432, "postgres"],
+  oracle: ["Oracle", 1521, ""],
   dm: ["达梦 DM8", 5236, ""],
   kingbase: ["人大金仓", 54321, "test"],
   gbase8a: ["GBase 8a", 5258, ""],
@@ -29,8 +30,22 @@ export interface Binding {
   targetId: string;
   session: string;
 }
+export const emptyBinding = (source: string): Binding => ({
+  source,
+  asset: "",
+  gateway: "",
+  service: "",
+  servicePort: 0,
+  targetId: "",
+  session: "",
+});
+export const isXshellTarget = (b?: Binding) =>
+  b?.source === "tianyue-win" && !!b.targetId && b.targetId !== b.session;
 export const bindingLabel = (b: Binding) =>
-  b.gateway + " / " + b.asset + " · " + b.service + ":" + b.servicePort;
+  isXshellTarget(b) ? "Xshell · " + b.asset + " · SSH"
+  : b.source === "tianyue-win"
+    ? b.asset + " · SSH · " + b.session.slice(0, 8)
+    : b.gateway + " / " + b.asset + " · " + b.service + ":" + b.servicePort;
 export const targetLabel = (
   p: Pick<Profile, "bastion" | "host" | "port" | "tunnel">,
 ) =>
@@ -113,7 +128,8 @@ export const emptyProfile = (kind: Kind): Profile => ({
   host: kind === "kingbase" ? "localhost" : "127.0.0.1",
   port: engines[kind][1],
   database: engines[kind][2],
-  server: "",
+  server: kind === "oracle" ? "service" : "",
+  ...(kind === "oracle" && { readOnly: true }),
   username: "",
   env: "dev",
   tls: false,

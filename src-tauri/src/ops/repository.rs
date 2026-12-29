@@ -135,6 +135,9 @@ impl Repository {
             return Ok(None);
         }
         let host = self.asset(&a.via, "ssh")?;
+        if host.plink {
+            return Err("Plink 交互终端无法用于 Docker 操作".into());
+        }
         if host.env != a.env || host.project != a.project {
             return Err("仅能选择同项目、同环境的 SSH 主机".into());
         }
