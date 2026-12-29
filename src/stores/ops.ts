@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { Modal, message } from "ant-design-vue";
 import { names, targetLabel, type Binding } from "../api/client";
+import type { CloseScope } from "./workspace";
 import { TerminalSquare, Boxes, Bot } from "lucide-vue-next";
 
 // 表单显式选择内置项目，空值仍表示尚未选择。资源树沿用原有的空归属。
@@ -275,7 +276,7 @@ export const useOps = defineStore("ops", () => {
     const count = new Set(tab.paneHosts).size;
     return count > 1 ? title + " +" + (count - 1) : title;
   }
-  function close(id = page.value) {
+  function close(id = page.value, confirmed = false) {
     const tab = tabs.value.find((t) => t.key === id);
     if (!tab) return;
     const a = tab.asset;
@@ -291,7 +292,8 @@ export const useOps = defineStore("ops", () => {
         else overview();
       }
     };
-    if (live.value.includes(id) || a.kind === "model")
+    // 批量关闭已统一确认，不再逐个弹窗。
+    if (!confirmed && (live.value.includes(id) || a.kind === "model"))
       Modal.confirm({
         title: "关闭「" + tabName(tab) + "」？",
         content:
@@ -304,6 +306,47 @@ export const useOps = defineStore("ops", () => {
         onOk: finish,
       });
     else finish();
+  }
+  // 批量关闭的范围按当前标签顺序计算。
+  function closeTargets(id = page.value, scope: CloseScope) {
+    const index = tabs.value.findIndex((t) => t.key === id);
+    if (index < 0) return [];
+    return tabs.value.filter(
+      (_, i) =>
+        scope === "all" ||
+        (scope === "others"
+          ? i !== index
+          : scope === "left"
+            ? i < index
+            : scope === "right"
+              ? i > index
+              : i === index),
+    );
+  }
+  function closeScope(id = page.value, scope: CloseScope) {
+    const group = closeTargets(id, scope);
+    if (!group.length) return;
+    const running = group.filter((t) => live.value.includes(t.key)).length,
+      chats = group.filter((t) => t.asset.kind === "model").length;
+    // 当前标签最后关闭，切换到仍保留的相邻标签。
+    const shut = () =>
+      group
+        .slice()
+        .sort(
+          (a, b) => Number(a.key === page.value) - Number(b.key === page.value),
+        )
+        .forEach((t) => close(t.key, true));
+    if (!running && !chats) return shut();
+    Modal.confirm({
+      title: "关闭 " + group.length + " 个标签？",
+      content:
+        (running
+          ? "其中 " + running + " 个会话将断开，远程任务可能仍在运行。"
+          : "") + (chats ? "对话内容将在本机清空，已发送的请求无法撤回。" : ""),
+      okText: "关闭",
+      cancelText: "取消",
+      onOk: shut,
+    });
   }
   function database(id: string) {
     page.value = "";
@@ -416,6 +459,8 @@ export const useOps = defineStore("ops", () => {
     consumeConnect,
     tabName,
     close,
+    closeTargets,
+    closeScope,
     database,
     edit,
     describe,

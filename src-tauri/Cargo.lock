@@ -1111,6 +1111,7 @@ name = "datahub"
 version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
+ "dunce",
  "flate2",
  "futures-util",
  "http-body-util",

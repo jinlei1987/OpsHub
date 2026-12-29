@@ -6,8 +6,10 @@ import {
   Select as ASelect,
   message,
 } from "ant-design-vue";
-import { Upload, CheckCircle2 } from "lucide-vue-next";
+import { Upload, CheckCircle2, Download } from "lucide-vue-next";
+import { Channel } from "@tauri-apps/api/core";
 import { api, desktop, engines, type Kind } from "../api/client";
+import { sizeLabel } from "../stores/ssh-transfers";
 
 type Driver = {
   id: string;
@@ -16,9 +18,13 @@ type Driver = {
   name: string;
   inUse?: boolean;
   missing?: boolean;
+  source?: string;
 };
-type Catalog = { items: Driver[]; defaultId: string };
+type Catalog = { items: Driver[]; defaultId: string; downloadable?: boolean };
 type Candidate = { info: Driver; token: string; file: string };
+type Remote = { version: string; recommended: boolean };
+const sources = { central: "Maven 中央仓库", aliyun: "阿里云镜像" } as const;
+type Source = keyof typeof sources;
 const props = defineProps<{
   kind: Kind;
   modelValue?: string;
@@ -36,7 +42,28 @@ const catalog = ref<Catalog>({ items: [], defaultId: "" }),
 const open = ref(false),
   busy = ref(false),
   error = ref(""),
-  selected = ref<string>();
+  selected = ref<string>(),
+  remote = ref(false),
+  versions = ref<Remote[]>([]),
+  version = ref<string>(),
+  coordinate = ref(""),
+  source = ref<Source>(
+    localStorage.getItem("opshub.driverSource") === "aliyun"
+      ? "aliyun"
+      : "central",
+  ),
+  progress = ref<{ downloaded: number; total: number | null }>(),
+  request = ref("");
+const sourceOptions = (Object.keys(sources) as Source[]).map((value) => ({
+  value,
+  label: sources[value],
+}));
+const versionOptions = computed(() =>
+  versions.value.map((v) => ({
+    value: v.version,
+    label: v.recommended ? `${v.version}（推荐）` : v.version,
+  })),
+);
 const driverLabel = (d: Driver) =>
   [
     d.id ? "自定义" : "内置",
@@ -159,8 +186,73 @@ function close() {
   if (busy.value) return;
   candidate.value = undefined;
   removing.value = undefined;
+  remote.value = false;
+  versions.value = [];
   open.value = false;
   error.value = "";
+}
+async function loadVersions() {
+  const data = await api<{ coordinate: string; versions: Remote[] }>(
+    "driver_versions",
+    { kind: props.kind, source: source.value },
+  );
+  if (disposed || !remote.value) return;
+  coordinate.value = data.coordinate;
+  versions.value = data.versions;
+  version.value = (
+    data.versions.find((v) => v.recommended) ?? data.versions[0]
+  )?.version;
+}
+function remoteOpen() {
+  if (!open.value || candidate.value || removing.value) return;
+  void run(async () => {
+    remote.value = true;
+    await loadVersions();
+  });
+}
+function changeSource(value: Source) {
+  if (value === source.value) return;
+  void run(async () => {
+    source.value = value;
+    localStorage.setItem("opshub.driverSource", value);
+    versions.value = [];
+    version.value = undefined;
+    await loadVersions();
+  });
+}
+function download() {
+  const picked = version.value;
+  if (!picked) return;
+  void run(async () => {
+    const id = crypto.randomUUID();
+    request.value = id;
+    progress.value = { downloaded: 0, total: 0 };
+    const output = new Channel<{
+      downloaded: number;
+      total: number | null;
+    }>();
+    output.onmessage = (u) => {
+      progress.value = u;
+    };
+    try {
+      candidate.value = await api<Candidate>("driver_download", {
+        kind: props.kind,
+        version: picked,
+        source: source.value,
+        request: id,
+        progress: output,
+      });
+    } finally {
+      request.value = "";
+      progress.value = undefined;
+    }
+  });
+}
+function cancelDownload() {
+  if (request.value)
+    void api("driver_download_cancel", { request: request.value }).catch(
+      () => undefined,
+    );
 }
 onMounted(async () => {
   if (!desktop) return;
@@ -227,6 +319,9 @@ onUnmounted(() => {
           <span>{{ candidate.info.name }} · {{ candidate.info.version }}</span>
           <code>{{ candidate.info.driverClass }}</code>
           <small>SHA-256</small><code>{{ candidate.info.id }}</code>
+          <template v-if="candidate.info.source"
+            ><small>来源</small><code>{{ candidate.info.source }}</code></template
+          >
         </div>
         <p class="warning">
           JAR
@@ -248,12 +343,84 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else>
-        <button class="dropzone" :disabled="busy" @click="inspect()">
-          <Upload />{{ busy ? "正在处理…" : "选择或拖入 JDBC 驱动包"
-          }}<small>单个独立 JAR，最多 64 MiB</small>
-        </button>
+        <div v-if="remote" class="remote">
+          <strong>从 Maven 下载 {{ engines[kind][0] }} 驱动</strong>
+          <label
+            >下载源
+            <a-select
+              aria-label="下载源"
+              :value="source"
+              :options="sourceOptions"
+              :disabled="busy || !!request"
+              @change="(v) => changeSource(v as Source)"
+            />
+          </label>
+          <label
+            >版本
+            <a-select
+              aria-label="驱动版本列表"
+              :value="version"
+              :options="versionOptions"
+              :disabled="busy || !!request || !versions.length"
+              :placeholder="
+                busy && !versions.length ? '读取版本…' : '暂无可用版本'
+              "
+              @change="(v) => (version = String(v))"
+            />
+          </label>
+          <code v-if="coordinate && version"
+            >{{ coordinate }}:{{ version }}</code
+          >
+          <span class="muted"
+            >版本列表来自所选仓库的元数据。推荐版本带内置校验值，其他版本按仓库发布的校验值核对，请自行「测试加载」。</span
+          >
+          <div v-if="progress" class="progress">
+            <progress
+              :value="progress.downloaded"
+              :max="progress.total || 1"
+            />
+            <span
+              >{{ sizeLabel(progress.downloaded)
+              }}<template v-if="progress.total">
+                / {{ sizeLabel(progress.total) }}</template
+              ></span
+            >
+          </div>
+          <div class="actions">
+            <a-button :disabled="busy" @click="remote = false">返回</a-button>
+            <a-button v-if="request" danger @click="cancelDownload"
+              >取消下载</a-button
+            >
+            <a-button
+              v-else
+              type="primary"
+              :disabled="busy || !version"
+              @click="download"
+              >下载</a-button
+            >
+          </div>
+        </div>
+        <template v-else>
+          <button class="dropzone" :disabled="busy" @click="inspect()">
+            <Upload />{{ busy ? "正在处理…" : "选择或拖入 JDBC 驱动包"
+            }}<small>单个独立 JAR，最多 64 MiB</small>
+          </button>
+          <button
+            v-if="catalog.downloadable"
+            class="remote-button"
+            :disabled="busy"
+            @click="remoteOpen"
+          >
+            <Download />从 Maven 下载<small
+              >官方仓库或阿里云镜像，下载后仍需确认信任</small
+            >
+          </button>
+        </template>
         <span class="muted"
           >默认版本仅用于新连接。测试加载会校验驱动和地址格式，登录验证请用「测试连接」。</span
+        >
+        <span v-if="catalog.downloadable === false" class="muted"
+          >此数据库的驱动需从厂商获取后导入。</span
         >
         <div class="entries">
           <article
@@ -346,7 +513,8 @@ onUnmounted(() => {
   width: 100%;
 }
 .entry strong,
-.dropzone {
+.dropzone,
+.remote-button {
   display: flex;
   align-items: center;
   gap: var(--gap);
@@ -369,7 +537,8 @@ onUnmounted(() => {
   overflow: auto;
 }
 .entry,
-.dropzone {
+.dropzone,
+.remote-button {
   padding: var(--pad);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -378,21 +547,45 @@ onUnmounted(() => {
   border-color: var(--accent);
 }
 .entry.chosen strong,
-.dropzone {
+.dropzone,
+.remote-button {
   color: var(--accent);
 }
 .entry code,
 details,
-.dropzone small {
+.dropzone small,
+.remote-button small,
+.remote code {
   color: var(--secondary);
   font-size: var(--small);
   user-select: text;
 }
-.dropzone {
+.dropzone,
+.remote-button {
   height: auto;
   background: var(--wash);
   border-style: dashed;
   justify-content: center;
+}
+.remote {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-width: 0;
+}
+.remote label,
+.progress {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+}
+.remote .ant-select,
+.progress progress {
+  flex: 1;
+  min-width: 0;
+}
+.progress progress {
+  accent-color: var(--accent);
 }
 .manager .actions {
   justify-content: flex-end;

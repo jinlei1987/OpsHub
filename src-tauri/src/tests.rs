@@ -772,6 +772,93 @@ async fn driver_cycle() {
 }
 
 #[tokio::test]
+#[ignore = "需要联网访问 Maven 仓库和独立临时驱动目录"]
+async fn driver_download_cycle() {
+    let mut svc = service();
+    let temp = env::temp_dir().join(format!("dh-download-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&temp).unwrap();
+    svc.db.0 = temp.join("workspace.sqlite");
+    svc.db.init().unwrap();
+    assert_eq!(
+        svc.list_drivers("mysql").await.unwrap()["downloadable"],
+        true
+    );
+    assert_eq!(
+        svc.list_drivers("gbase8a").await.unwrap()["downloadable"],
+        false
+    );
+    let svc = &svc;
+    let fetch = |version: &'static str, source: &'static str, cancel: bool| async move {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        if cancel {
+            tx.send(()).unwrap();
+        }
+        crate::driver_download::fetch(svc, "mysql", version, source, &mut rx, None).await
+    };
+    let staged = || {
+        std::fs::read_dir(crate::drivers::staging())
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let pin = "8776e2ebc46072c9a47ea59d98298c4273bd9f16a7b26b5dfa4744535aa26c62";
+    // 已取消的请求在联网前返回。
+    assert_eq!(
+        fetch("9.1.0", "central", true).await.unwrap_err(),
+        "已取消下载"
+    );
+    let first = fetch("9.1.0", "central", false).await.unwrap();
+    assert_eq!(first["file"], "mysql-connector-j-9.1.0.jar");
+    assert_eq!(first["info"]["driverClass"], "com.mysql.cj.jdbc.Driver");
+    assert_eq!(first["info"]["id"], pin);
+    let note = first["info"]["source"].as_str().unwrap();
+    assert!(
+        note.contains("repo.maven.apache.org")
+            && note.contains("com.mysql:mysql-connector-j:9.1.0")
+            && note.ends_with("与内置校验值一致"),
+        "{note}"
+    );
+    assert_eq!(staged(), 1);
+    // 新候选顶替旧候选时清理临时文件；无效的版本、下载源在联网前被拒绝。
+    let second = fetch("9.1.0", "aliyun", false).await.unwrap();
+    assert_eq!(staged(), 1);
+    assert!(second["info"]["source"]
+        .as_str()
+        .unwrap()
+        .contains("maven.aliyun.com"));
+    assert_eq!(
+        fetch("../9.1.0", "central", false).await.unwrap_err(),
+        "驱动版本号无效"
+    );
+    assert_eq!(
+        fetch("9.1.0", "evil", false).await.unwrap_err(),
+        "未知的驱动下载源"
+    );
+    // 仓库里没有的版本在写入前被拒绝。
+    assert!(fetch("0.0.0", "central", false)
+        .await
+        .unwrap_err()
+        .contains("没有这个版本"));
+    assert_eq!(staged(), 1);
+    // 导入后临时文件消失，同一内容再次下载按已导入处理。
+    let token = second["token"].as_str().unwrap().to_owned();
+    assert_eq!(svc.import_driver(&token).await.unwrap(), pin);
+    assert_eq!(staged(), 0);
+    assert_eq!(
+        fetch("9.1.0", "aliyun", false).await.unwrap_err(),
+        "此驱动已导入"
+    );
+    assert_eq!(staged(), 0);
+    assert_eq!(
+        svc.list_drivers("mysql").await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test]
 #[ignore = "仅使用 dev-transfer-pg、dev-transfer-mysql 和独立临时驱动目录"]
 async fn custom_driver_connection() {
     for (kind, port, key) in [

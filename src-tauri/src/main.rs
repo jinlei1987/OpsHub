@@ -7,8 +7,10 @@ mod bin_store;
 mod credentials;
 mod csv_stream;
 mod database_admin;
+mod driver_download;
 mod drivers;
 mod edit;
+mod host_import;
 mod model;
 mod mongo_edit;
 mod ops;
@@ -441,7 +443,8 @@ fn main() {
             }
         })
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
+            // Tauri 返回的规范路径在 Windows 上带 \\?\ 前缀，Java 的 classpath 不接受。
+            let dir = dunce::simplified(&app.path().app_data_dir()?).to_path_buf();
             std::fs::create_dir_all(&dir)?;
             // 防止另一个进程在删除尚未提交时清除待核实副本。
             let lease = std::fs::OpenOptions::new()
@@ -478,7 +481,7 @@ fn main() {
                 credentials: Default::default(),
                 drivers: Default::default(),
                 bin: Default::default(),
-                root: app.path().resource_dir()?.join("resources"),
+                root: dunce::simplified(&app.path().resource_dir()?).join("resources"),
                 db,
                 sessions: Default::default(),
                 running: Default::default(),
@@ -554,12 +557,16 @@ fn main() {
             ops::ssh::ssh_input,
             ops::ssh::ssh_resize,
             ops::ssh::ssh_close,
+            host_import::ssh_hosts_import,
             drivers::driver_list,
             drivers::driver_inspect,
             drivers::driver_import,
             drivers::driver_test,
             drivers::driver_default,
             drivers::driver_remove,
+            driver_download::driver_versions,
+            driver_download::driver_download,
+            driver_download::driver_download_cancel,
             edit_preview,
             edit_apply,
             edit_discard,

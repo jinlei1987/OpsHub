@@ -7,6 +7,7 @@ use crate::{
 use ring::digest::{digest, SHA256};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -14,19 +15,22 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, String>;
 const IO: &str = "驱动文件不可用，请检查本机文件和目录权限";
 const BUSY: &str = "驱动正在使用，请稍后重试";
 const MISSING: &str = "缺少所选驱动，请在驱动管理中导入对应 JAR";
-const LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 64 * 1024 * 1024;
+const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Default)]
 pub struct DriverStore {
     pub access: tokio::sync::RwLock<()>,
     pub(crate) uploads: Mutex<Option<(Instant, Vec<PathBuf>)>>,
     drop: Mutex<Option<PathBuf>>,
     preview: Mutex<Option<Candidate>>,
+    pub downloads: Mutex<HashMap<Uuid, oneshot::Sender<()>>>,
 }
 struct Candidate {
     token: String,
@@ -46,7 +50,7 @@ pub fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn validate_kind(kind: &str) -> Result<()> {
+pub(crate) fn validate_kind(kind: &str) -> Result<()> {
     if JDBC.contains(&kind) {
         Ok(())
     } else {
@@ -145,6 +149,40 @@ fn default_id(folder: &Path) -> String {
         .filter(|id| valid_id(id))
         .unwrap_or_default()
 }
+// 在线下载的候选放在临时目录，导入前仍由 inspect 与 import 重新读取并核对摘要。
+pub(crate) fn staging() -> PathBuf {
+    std::env::temp_dir().join("opshub-drivers")
+}
+pub(crate) fn stage(data: &[u8]) -> Result<PathBuf> {
+    let dir = staging();
+    fs::create_dir_all(&dir).map_err(|_| IO)?;
+    let file = dir.join(format!("{}.jar", Uuid::new_v4()));
+    save(&file, data)?;
+    Ok(file)
+}
+pub(crate) fn discard(file: &Path) {
+    if file.starts_with(staging()) {
+        let _ = fs::remove_file(file);
+    }
+}
+pub(crate) fn clean_staging() {
+    let Ok(entries) = fs::read_dir(staging()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_none_or(|age| age > STALE);
+        if meta.is_file() && expired {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 impl Service {
     fn folder(&self, kind: &str) -> Result<PathBuf> {
         validate_kind(kind)?;
@@ -195,7 +233,9 @@ impl Service {
                 items.push(info);
             }
         }
-        Ok(json!({"items":items,"defaultId":default}))
+        Ok(
+            json!({"items":items,"defaultId":default,"downloadable":crate::driver_download::downloadable(kind)}),
+        )
     }
     pub(crate) async fn inspect_driver(&self, kind: &str, file: PathBuf) -> Result<Value> {
         let folder = self.folder(kind)?;
@@ -209,14 +249,18 @@ impl Service {
         let token = Uuid::new_v4().to_string();
         let result =
             json!({"info":info,"file":file.file_name().and_then(|n|n.to_str()),"token":token});
-        *self.drivers.preview.lock().unwrap() = Some(Candidate {
+        let mut preview = self.drivers.preview.lock().unwrap();
+        // 下载到临时目录的候选被顶替后不再需要。
+        if let Some(old) = preview.replace(Candidate {
             token,
             kind: kind.into(),
             id,
             file,
             info,
             created: Instant::now(),
-        });
+        }) {
+            discard(&old.file);
+        }
         Ok(result)
     }
     pub(crate) async fn import_driver(&self, token: &str) -> Result<String> {
@@ -236,7 +280,9 @@ impl Service {
             ..
         } = candidate;
         let folder = self.folder(&kind)?;
-        let data = verify(&file, &id)?;
+        let data = verify(&file, &id);
+        discard(&file);
+        let data = data?;
         let _lock = self.drivers.access.try_write().map_err(|_| BUSY)?;
         fs::create_dir_all(&folder).map_err(|_| IO)?;
         let dest = folder.join(format!("{id}.jar"));
