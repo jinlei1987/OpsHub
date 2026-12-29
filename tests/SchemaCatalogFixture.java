@@ -55,6 +55,42 @@ public final class SchemaCatalogFixture {
                         });
     }
 
+    private static void checkLegacyCatalog(DatabaseMetaData metadata) throws SQLException {
+        var root = new Target("kingbase", "localhost", 54321, "AWS7", "", "", false, "");
+        var scoped = new Target("kingbase", "localhost", 54321, "AWS7", "", "", false, "REPORT");
+        for (var mode : List.of("unsupported", "old-api", "state", "null", "blank")) {
+            var legacy =
+                    (Connection)
+                            Proxy.newProxyInstance(
+                                    Connection.class.getClassLoader(),
+                                    new Class[] {Connection.class},
+                                    (obj, method, args) -> switch (method.getName()) {
+                                        case "getSchema" -> switch (mode) {
+                                            case "unsupported" -> throw new SQLFeatureNotSupportedException();
+                                            case "state" -> throw new SQLException("unsupported", "0A000");
+                                            case "old-api" -> throw new AbstractMethodError();
+                                            case "blank" -> " ";
+                                            default -> null;
+                                        };
+                                        case "getCatalog" -> "AWS7";
+                                        case "getMetaData" -> metadata;
+                                        case "createStatement" -> throw new SQLException("无目录权限");
+                                        default -> throw new AssertionError("意外驱动调用 " + method);
+                                    });
+            var catalog = Queries.catalog(legacy, root);
+            if (!List.of("REPORT.items", "REPORT.audit", "PUBLIC.ignored").equals(catalog.get("objects"))
+                    || !List.of("REPORT.audit").equals(catalog.get("views"))
+                    || catalog.containsKey("schemas"))
+                throw new AssertionError("旧驱动应保留带模式前缀的平铺目录 " + mode);
+            try {
+                Queries.catalog(legacy, scoped);
+                throw new AssertionError("指定模式不可退回全量目录");
+            } catch (IllegalArgumentException expected) {
+                if (!expected.getMessage().contains("模式")) throw expected;
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var schemaStatements = new ArrayList<String>();
         var statement =
@@ -125,6 +161,7 @@ public final class SchemaCatalogFixture {
             throw new AssertionError("表未按模式过滤");
         if (!catalog.get("views").equals(List.of("REPORT.audit")))
             throw new AssertionError("视图未按模式过滤");
+        checkLegacyCatalog(metadata);
 
         var driver =
                 new Driver() {

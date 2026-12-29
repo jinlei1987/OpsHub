@@ -62,11 +62,9 @@ fn java_path(path: &Path) -> PathBuf {
 
 pub(crate) fn java(dir: &Path, file: Option<&Path>, class: &str) -> Result<Command> {
     let dir = java_path(dir);
-    let file = file.map(java_path);
-    let classpath = std::env::join_paths(
-        std::iter::once(dir.join("lib").join("*")).chain(file.as_deref().map(Path::to_path_buf)),
-    )
-    .map_err(|_| "驱动路径不合法")?;
+    let classpath =
+        std::env::join_paths(std::iter::once(dir.join("lib").join("*")).chain(file.map(java_path)))
+            .map_err(|_| "驱动路径不合法")?;
     let mut command =
         Command::new(
             dir.join("runtime/bin")
@@ -89,35 +87,76 @@ pub(crate) fn java(dir: &Path, file: Option<&Path>, class: &str) -> Result<Comma
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // 备份和事务会话只读取标准输出，不能保留无人消费的错误管道。
+        .stderr(Stdio::null());
     Ok(command)
+}
+
+async fn jdbc_diagnostic(
+    mut stream: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    // 只保留有限的启动诊断，超出部分继续读完，防止驱动写满管道阻塞。
+    let mut prefix = Vec::new();
+    (&mut stream).take(8192).read_to_end(&mut prefix).await?;
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+    Ok(prefix)
 }
 
 pub async fn bridge(dir: &Path, file: Option<&Path>, payload: Value) -> Result<Value> {
     let mut proc = java(dir, file, "dev.datahub.jdbc.Bridge")?
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "未能启动内置 Java 服务")?;
     let mut input = proc.stdin.take().ok_or("JDBC 服务不可用")?;
-    input
-        .write_all(payload.to_string().as_bytes())
-        .await
-        .map_err(|_| "无法发送 JDBC 请求")?;
-    drop(input);
-    let out = proc
-        .wait_with_output()
-        .await
-        .map_err(|_| "JDBC 服务异常退出")?;
+    let errors = proc.stderr.take().ok_or("JDBC 服务不可用")?;
+    // 驱动可能在读取请求之前就输出诊断。并行处理三个管道，写完立即关闭 stdin。
+    let send = async move { input.write_all(payload.to_string().as_bytes()).await };
+    let (sent, output, diagnostic) =
+        tokio::join!(send, proc.wait_with_output(), jdbc_diagnostic(errors));
+    let mut out = output.map_err(|_| "JDBC 服务异常退出")?;
+    out.stderr = diagnostic.unwrap_or_default();
+    if sent.is_err() && out.status.success() {
+        return Err("无法发送 JDBC 请求".into());
+    }
     parse_jdbc_output(out)
 }
+
+// 厂商诊断可能带有路径、SQL 或凭据。只返回固定分类，绝不拼接原文。
+fn jdbc_startup_hint(stderr: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(stderr);
+    [
+        (
+            "ClassNotFoundException: dev.datahub.jdbc.Bridge",
+            "ClassNotFoundException: dev.datahub.jdbc.Bridge，请检查内置 JDBC 服务",
+        ),
+        (
+            "Could not find or load main class",
+            "Java 主类加载失败，请检查内置 JDBC 服务",
+        ),
+        (
+            "ClassNotFoundException",
+            "ClassNotFoundException，请检查驱动类和路径",
+        ),
+        (
+            "NoClassDefFoundError",
+            "NoClassDefFoundError，请检查驱动依赖",
+        ),
+        ("UnsupportedClassVersionError", "驱动与内置 Java 版本不兼容"),
+        ("OutOfMemoryError", "Java 内存不足"),
+    ]
+    .into_iter()
+    .find_map(|(key, hint)| text.contains(key).then_some(hint))
+}
+
 pub(crate) fn parse_jdbc_output(out: std::process::Output) -> Result<Value> {
     let value: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        let detail = detail.trim().chars().take(512).collect::<String>();
-        if detail.is_empty() {
-            format!("JDBC 响应无效（进程状态：{}）", out.status)
-        } else {
-            format!("JDBC 响应无效（进程状态：{}）：{detail}", out.status)
+        let mut message = format!("JDBC 响应无效（进程状态：{}）", out.status);
+        if let Some(hint) = jdbc_startup_hint(&out.stderr) {
+            message.push('，');
+            message.push_str(hint);
         }
+        message
     })?;
     if let Some(error) = value["error"].as_str() {
         return Err(error.into());
@@ -418,3 +457,22 @@ fn safe_filter(value: &mongodb::bson::Bson) -> bool {
 }
 
 pub(crate) mod inspect;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn jdbc_diagnostic_drains_large_stream_without_buffering_it_all() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let send = async move {
+            writer.write_all(&vec![b'x'; 1024 * 1024]).await.unwrap();
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(send, jdbc_diagnostic(reader))
+        })
+        .await
+        .expect("诊断输出超过管道容量时仍应读至 EOF");
+        assert_eq!(result.unwrap(), vec![b'x'; 8192]);
+    }
+}

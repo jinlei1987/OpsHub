@@ -725,18 +725,45 @@ fn jdbc_startup_failure_preserves_diagnostics() {
     #[cfg(windows)]
     let status = std::os::windows::process::ExitStatusExt::from_raw(1);
     #[cfg(unix)]
-    let status = std::os::unix::process::ExitStatusExt::from_raw(1);
-    let output = std::process::Output {
-        status,
-        stdout: vec![],
-        stderr: b"java.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\n".to_vec(),
+    let status = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+    let failure = |stderr: &[u8]| {
+        crate::adapters::parse_jdbc_output(std::process::Output {
+            status,
+            stdout: vec![],
+            stderr: stderr.to_vec(),
+        })
+        .unwrap_err()
     };
-    let error = crate::adapters::parse_jdbc_output(output).unwrap_err();
+    let error = failure(b"java.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\n");
     assert!(error.contains("1"), "缺少 Java 退出码：{error}");
     assert!(
         error.contains("ClassNotFoundException: dev.datahub.jdbc.Bridge"),
         "缺少 Java 错误详情：{error}"
     );
+    assert_eq!(
+        error,
+        failure(b"/private/example\njava.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\npassword=fixture\njdbc:example://host/db"),
+        "仅允许返回预定义的启动诊断"
+    );
+    assert_eq!(
+        failure(b""),
+        failure(b"unexpected login failure: fixture\nSELECT example"),
+        "未知错误不得透传原文"
+    );
+}
+
+#[tokio::test]
+#[ignore = "使用内置 Java 运行时检查会话和备份进程的管道"]
+async fn jdbc_streaming_processes_do_not_pipe_stderr() {
+    let svc = service();
+    for class in ["dev.datahub.jdbc.SqlSession", "dev.datahub.jdbc.Backup"] {
+        let mut child = crate::adapters::java(&svc.root, None, class)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        assert!(child.stderr.is_none(), "{class} 不应创建无人读取的错误管道");
+        child.kill().await.unwrap();
+    }
 }
 
 #[tokio::test]

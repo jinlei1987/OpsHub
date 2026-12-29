@@ -75,16 +75,10 @@ final class Queries {
         var meta = conn.getMetaData();
         String schema = null;
         if (target.kind().equals("dm") && !target.database().isBlank()) schema = target.database();
-        else if (!target.kind().equals("mysql")) {
-            try {
-                schema = conn.getSchema();
-            } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
-                /* 旧驱动仅支持全量枚举 */
-            }
-        }
+        else if (!target.kind().equals("mysql")) schema = target.checkedSchema(conn);
         boolean mysql = target.kind().equals("mysql");
         boolean postgres = target.kind().equals("postgres");
-        boolean schemaScoped = postgres || target.kind().equals("kingbase");
+        boolean schemaScoped = postgres || (target.kind().equals("kingbase") && schema != null);
         String database = Objects.toString(conn.getCatalog(), "");
         var result = new HashMap<String, Object>();
         if (mysql || postgres) {
@@ -116,7 +110,7 @@ final class Queries {
         var names = new ArrayList<String>();
         var views = new ArrayList<String>();
         var otherObjects = new ArrayList<String>();
-        // PostgreSQL 的 schemaPattern 将下划线视作通配符，转义并复核每个返回的命名空间。
+        // 模式匹配会将下划线视作通配符，转义并复核每个返回的命名空间。
         String pattern =
                 schemaScoped && schema != null
                         ? schema.replace("_", "\\_").replace("%", "\\%")

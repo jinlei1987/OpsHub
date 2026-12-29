@@ -525,6 +525,7 @@ const matchesConnection = (c: Connection) =>
   matches(c.profile.database ?? "");
 const PAGE_SIZE = 200;
 function objectLabel(c: Connection, name: string) {
+  if (c.profile.kind !== "kingbase") return name;
   const schema = c.profile.schema || ws.catalogs[c.id]?.schema;
   const prefix = schema ? schema + "." : "";
   return prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
