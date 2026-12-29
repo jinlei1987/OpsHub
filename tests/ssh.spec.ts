@@ -34,7 +34,41 @@ test.beforeEach(async ({ page }) => {
       __TAURI_INTERNALS__: {
         transformCallback: () => 1,
         unregisterCallback: () => {},
-        invoke: async (cmd: string, a: any) => {
+        invoke: async (cmd: string, a: any, options: any) => {
+          if (cmd === "ssh_hosts_import") {
+            // 与后端一致：zip 魔数按 Xshell 会话包处理，其余交给 SSH config 解析。
+            if (a[0] !== 0x50 || a[1] !== 0x4b) return { format: "config" };
+            actions.push(
+              "xshell:" +
+                a.length +
+                ":" +
+                decodeURIComponent(options.headers["x-name"]),
+            );
+            return {
+              format: "xshell",
+              items: [
+                {
+                  name: "10.19.10.1_域名转发",
+                  host: "10.19.10.1",
+                  port: 22022,
+                  user: "root",
+                },
+                {
+                  name: "10.19.10.1_副本",
+                  host: "10.19.10.1",
+                  port: 22022,
+                  user: "root",
+                },
+                {
+                  name: "10.19.10.2",
+                  host: "10.19.10.2",
+                  port: 22022,
+                  user: "root",
+                },
+              ],
+              skipped: { 缺少用户名: 1, 经代理或跳板连接: 2 },
+            };
+          }
           if (cmd === "inventory")
             return {
               profiles: [],
@@ -350,6 +384,20 @@ async function open(page: Page, name = "应用节点") {
 }
 const calls = (page: Page) =>
   page.evaluate(() => (window as any).actions as string[]);
+test("概览复制 SSH 主机保留地址和环境，取消不保存或连接", async ({ page }) => {
+  const row = page.locator(".op-row").filter({ hasText: "另一环境" });
+  await row.getByTitle("复制主机").click();
+  const modal = page.locator(".ant-modal:visible");
+  await expect(modal.getByLabel("资源名称")).toHaveValue("另一环境 副本");
+  await expect(modal.getByLabel("SSH 主机地址")).toHaveValue("server2.invalid");
+  await expect(modal.getByLabel("SSH 用户名")).toHaveValue("tester");
+  await expect(modal).toContainText("生产环境");
+  await expect(modal.getByPlaceholder("请输入 SSH 密码")).toHaveValue("");
+  await modal.getByLabel("SSH 主机地址").fill("new.invalid");
+  await modal.getByRole("button", { name: /取\s*消/ }).click();
+  await expect(row).toContainText("server2.invalid");
+  expect(await calls(page)).toEqual([]);
+});
 test("SSH 表单可测试密码、选择私钥，改目标后清空密码", async ({ page }) => {
   await page.getByRole("button", { name: "添加SSH 主机" }).first().click();
   await page.getByLabel("资源名称").fill("演示主机");
@@ -572,6 +620,39 @@ test("每次双击新建一个 SSH 标签，Tab 独立，关闭只影响对应�
   await page.locator(".tab").filter({ hasText: "应用节点" }).first().click();
   await checkFit(page);
   expect((await sessions(page)).length).toBe(3);
+});
+test("右键资源标签批量关闭，在线会话只确认一次", async ({ page }) => {
+  await node(page).dblclick();
+  await expect(page.locator(".op-session")).toHaveCount(1);
+  await node(page).dblclick();
+  await expect(page.locator(".op-session")).toHaveCount(2);
+  const first = (await sessions(page)).map((a) => a.session);
+  const closed = () => page.evaluate(() => (window as any).closedSessions);
+  // 右键第二个标签关闭其他：只关第一个，剩余标签保持连接。
+  await page.locator(".tab").nth(1).click({ button: "right" });
+  await page
+    .locator(".tab-command:visible")
+    .filter({ hasText: "关闭其他" })
+    .click();
+  await expect(page.getByText("关闭 1 个标签？")).toBeVisible();
+  await expect(
+    page.getByText("其中 1 个会话将断开", { exact: false }),
+  ).toBeVisible();
+  await page.locator(".ant-modal-confirm .ant-btn-primary").click();
+  await expect(page.locator(".op-session")).toHaveCount(1);
+  expect(await closed()).toEqual([first[0]]);
+  await expect(page.locator(".status")).toContainText("SSH 会话 1");
+  // 资源标签上 Ctrl+Shift+W 等同于菜单里的“关闭全部标签”；焦点在终端内时快捷键留给终端。
+  await node(page).dblclick();
+  await expect(page.locator(".op-session")).toHaveCount(2);
+  await page.locator(".tab").filter({ hasText: "应用节点" }).last().click();
+  await page.keyboard.press("ControlOrMeta+Shift+w");
+  await expect(page.getByText("关闭 2 个标签？")).toBeVisible();
+  await page.locator(".ant-modal-confirm .ant-btn-primary").click();
+  await expect(page.locator(".op-session")).toHaveCount(0);
+  await expect
+    .poll(async () => (await closed()).sort())
+    .toEqual((await sessions(page)).map((a) => a.session).sort());
 });
 test("四分屏切换主机、工具跟随焦点，切换标签不重连，缩放不截底行", async ({
   page,
@@ -1261,6 +1342,63 @@ test("SSH config 仅读取静态主机，排除代理与不完整项", async ({ 
   expect(await calls(page)).not.toContain("save:demo.invalid:2222");
   await page.locator(".ant-modal-confirm .ant-btn-primary").click();
   await expect.poll(() => calls(page)).toContain("save:demo.invalid:2222");
+  expect(await calls(page)).not.toContain("ssh_connect");
+});
+test("导入入口自动识别 Xshell 会话 zip：只上传字节，预览后新建且不带密码", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const w = window as any,
+      invoke = w.__TAURI_INTERNALS__.invoke;
+    // 原样转发全部参数，含上传字节的请求头。
+    w.__TAURI_INTERNALS__.invoke = (...args: any[]) => {
+      const [cmd, a] = args;
+      if (cmd === "asset_save")
+        w.actions.push(
+          "asset:" +
+            a.asset.name +
+            ":" +
+            a.asset.user +
+            ":" +
+            JSON.stringify(a.secret),
+        );
+      return invoke(...args);
+    };
+  });
+  await page.getByRole("button", { name: "添加SSH 主机" }).first().click();
+  // Xshell 与 SSH config 共用一个导入入口。
+  const file = page.locator(".ant-modal input[type=file]");
+  await expect(file).toHaveCount(1);
+  await file.setInputFiles({
+    name: "正式环境.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from("PK\u0003\u0004demo"),
+  });
+  const box = page
+    .getByRole("dialog")
+    .filter({ hasText: "从 Xshell 会话导入" });
+  await expect(box).toContainText("root@10.19.10.1:22022");
+  await expect(box).toContainText("10.19.10.2 · root@10.19.10.2:22022");
+  await expect(box).toContainText("不包含密码");
+  await expect(box).toContainText(
+    "已跳过 3 项：缺少用户名 1 项，经代理或跳板连接 2 项",
+  );
+  await expect(box.locator("input[type=checkbox]:disabled")).toHaveCount(1);
+  expect(await calls(page)).toContain("xshell:8:正式环境.zip");
+  await box.getByText("核对导入").click();
+  await expect(page.locator(".ant-modal-confirm")).toContainText(
+    "导入 2 台服务器",
+  );
+  await page.locator(".ant-modal-confirm .ant-btn-primary").click();
+  await expect.poll(() => calls(page)).toContain("save:10.19.10.2:22022");
+  expect((await calls(page)).filter((c) => c.startsWith("save:"))).toEqual([
+    "save:10.19.10.1:22022",
+    "save:10.19.10.2:22022",
+  ]);
+  expect((await calls(page)).filter((c) => c.startsWith("asset:"))).toEqual([
+    'asset:10.19.10.1_域名转发:root:""',
+    'asset:10.19.10.2:root:""',
+  ]);
   expect(await calls(page)).not.toContain("ssh_connect");
 });
 test("文件分段定位和目录增量下载取消", async ({ page }) => {

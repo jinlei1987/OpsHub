@@ -26,6 +26,29 @@ const REQUIRED: &str = "请输入 SSH 密码";
 const LOST: &str = "SSH 会话不可用，请重新连接";
 const TIMEOUT: &str = "网络超时，请检查主机和端口";
 const CHANGED: &str = "主机指纹已变化，已停止认证。请向管理员核实后重新配置主机";
+fn handshake_error(error: russh::Error) -> &'static str {
+    use russh::Error;
+    use std::io::ErrorKind;
+    const CLOSED: &str = "SSH 握手期间连接已断开，尚未验证密码。请核对转发端口及原会话状态";
+    match error {
+        Error::Disconnect | Error::HUP => CLOSED,
+        Error::IO(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            CLOSED
+        }
+        Error::NoCommonAlgo { .. } => "SSH 客户端和服务端没有共同支持的算法",
+        Error::Version => "未收到有效的 SSH 版本信息，请检查服务端口",
+        Error::ConnectionTimeout => TIMEOUT,
+        _ => "SSH 握手失败，尚未取得主机指纹",
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Options {
@@ -65,7 +88,8 @@ fn same_host(a: &Asset, b: &Asset) -> bool {
 pub fn same_identity(a: &Asset, b: &Asset) -> bool {
     same_host(a, b)
         && a.user == b.user
-        && matches!((&a.ssh,&b.ssh),(Some(x),Some(y)) if x.mode==y.mode&&x.key_path==y.key_path)
+        && ((a.plink && b.plink)
+            || matches!((&a.ssh,&b.ssh),(Some(x),Some(y)) if x.mode==y.mode&&x.key_path==y.key_path))
 }
 pub(super) fn reusable(a: &Asset, b: &Asset) -> bool {
     a.id == b.id
@@ -271,9 +295,9 @@ impl Links {
         }
         .map_err(|_| TIMEOUT)?;
         let fp = verified.lock().map_err(|_| LOST)?.clone();
-        let mut handle = connection.map_err(|_| {
+        let mut handle = connection.map_err(|e| {
             if fp.is_empty() {
-                "SSH 握手失败，请检查服务及算法兼容性"
+                handshake_error(e)
             } else if !cfg.fingerprint.is_empty() && fp != cfg.fingerprint {
                 CHANGED
             } else {
@@ -358,6 +382,9 @@ pub async fn prepare(
         return Err("资源类型错误".into());
     }
     a.check()?;
+    if a.plink {
+        return Err("请在 Plink 交互终端中核对主机指纹并登录".into());
+    }
     let old = if a.id.is_empty() {
         repo.require_project(&a.project)?;
         None
@@ -718,6 +745,11 @@ pub(super) mod tests {
             ..Default::default()
         };
         (a, lines.next().unwrap().into(), dir)
+    }
+    #[test]
+    fn disconnect_is_not_an_algorithm_error() {
+        assert!(handshake_error(russh::Error::Disconnect).contains("尚未验证密码"));
+        assert!(handshake_error(russh::Error::Version).contains("版本信息"));
     }
     #[test]
     fn credentials_bound_to_target() {

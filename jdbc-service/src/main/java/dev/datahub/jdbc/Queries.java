@@ -75,15 +75,14 @@ final class Queries {
         var meta = conn.getMetaData();
         String schema = null;
         if (target.kind().equals("dm") && !target.database().isBlank()) schema = target.database();
-        else if (!target.kind().equals("mysql")) {
-            try {
-                schema = conn.getSchema();
-            } catch (SQLFeatureNotSupportedException | AbstractMethodError ignored) {
-                /* 旧驱动仅支持全量枚举 */
-            }
-        }
+        else if (!target.kind().equals("mysql")) schema = target.checkedSchema(conn);
         boolean mysql = target.kind().equals("mysql");
         boolean postgres = target.kind().equals("postgres");
+        boolean oracle = target.kind().equals("oracle");
+        if (oracle && (schema == null || schema.isBlank())) schema = meta.getUserName();
+        if (oracle && (schema == null || schema.isBlank()))
+            throw new IllegalArgumentException("无法确定 Oracle 当前模式");
+        boolean schemaScoped = postgres || (target.kind().equals("kingbase") && schema != null);
         String database = Objects.toString(conn.getCatalog(), "");
         var result = new HashMap<String, Object>();
         if (mysql || postgres) {
@@ -99,35 +98,35 @@ final class Queries {
                                           + " pg_catalog.has_database_privilege(oid,'CONNECT')"
                                           + " ORDER BY datname",
                             database));
-            if (postgres) {
-                result.put("schema", Objects.toString(schema, ""));
-                result.put(
-                        "schemas",
-                        namespaces(
-                                conn,
-                                "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~"
-                                    + " '^pg_' AND nspname<>'information_schema' AND"
-                                    + " pg_catalog.has_schema_privilege(oid,'USAGE') ORDER BY"
-                                    + " nspname",
-                                schema));
-            }
+        }
+        if (schemaScoped) {
+            result.put("schema", Objects.toString(schema, ""));
+            result.put(
+                    "schemas",
+                    namespaces(
+                            conn,
+                            "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname !~"
+                                + " '^pg_' AND nspname<>'information_schema' AND"
+                                + " pg_catalog.has_schema_privilege(oid,'USAGE') ORDER BY"
+                                + " nspname",
+                            schema));
         }
         var names = new ArrayList<String>();
         var views = new ArrayList<String>();
         var otherObjects = new ArrayList<String>();
-        // PostgreSQL 的 schemaPattern 将下划线视作通配符，转义并复核每个返回的命名空间。
+        // 模式匹配会将下划线视作通配符，转义并复核每个返回的命名空间。
         String pattern =
-                postgres && schema != null
+                schemaScoped && schema != null
                         ? schema.replace("_", "\\_").replace("%", "\\%")
                         : schema;
-        if (!(mysql && database.isBlank()) && !(postgres && schema == null))
+        if (!(mysql && database.isBlank()) && !(schemaScoped && schema == null))
             try (var tables =
                     meta.getTables(
                             conn.getCatalog(), pattern, "%", new String[] {"TABLE", "VIEW"})) {
                 while (tables.next() && names.size() < 20000) {
                     String name = tables.getString("TABLE_NAME");
                     String owner = tables.getString("TABLE_SCHEM");
-                    if (postgres && !Objects.equals(schema, owner)) continue;
+                    if ((schemaScoped || oracle) && !Objects.equals(schema, owner)) continue;
                     if (mysql && !database.equals(tables.getString("TABLE_CAT"))) continue;
                     if (owner != null && !owner.isBlank() && !target.kind().equals("mysql"))
                         name = owner + "." + name;
@@ -189,8 +188,15 @@ final class Queries {
             throws SQLException {
         var query = checkedSelect(sql);
         // 驱动只读提示不能替代服务端最小权限账号。每个请求独享连接，查询结束一律回滚。
-        conn.setReadOnly(true);
+        boolean oracle = target.kind().equals("oracle");
+        if (!oracle) conn.setReadOnly(true);
         conn.setAutoCommit(false);
+        if (oracle) {
+            try (var transaction = conn.createStatement()) {
+                transaction.setQueryTimeout(5);
+                transaction.execute("SET TRANSACTION READ ONLY");
+            }
+        }
         try (var statement = conn.prepareStatement(query)) {
             statement.setMaxRows(MAX_ROWS + 1);
             statement.setQueryTimeout(15);

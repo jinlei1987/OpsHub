@@ -81,27 +81,35 @@ function duplicate(name: string) {
       }}</span>
     </button>
     <div class="tab-scroll" ref="strip" data-tauri-drag-region>
-      <button
-        class="tab"
+      <a-dropdown
         v-for="tab in hub.tabs"
         :key="tab.key"
-        :class="{ active: hub.page === tab.key }"
-        :aria-pressed="hub.page === tab.key"
-        :title="mask(tabCaption(tab))"
-        @click="hub.activate(tab.key)"
-        @auxclick.middle.prevent="hub.close(tab.key)"
+        :trigger="['contextmenu']"
+        :destroy-popup-on-hide="true"
       >
-        <component
-          :is="
-            tab.asset.kind === 'model' ? MessageSquare : icons[tab.asset.kind]
-          "
-        /><span>{{ mask(hub.tabName(tab)) }}</span>
-        <X
-          class="close"
-          aria-label="关闭资源标签"
-          @click.stop="hub.close(tab.key)"
-        />
-      </button>
+        <button
+          class="tab"
+          :class="{ active: hub.page === tab.key }"
+          :aria-pressed="hub.page === tab.key"
+          :title="mask(tabCaption(tab))"
+          @click="hub.activate(tab.key)"
+          @auxclick.middle.prevent="hub.close(tab.key)"
+        >
+          <component
+            :is="
+              tab.asset.kind === 'model' ? MessageSquare : icons[tab.asset.kind]
+            "
+          /><span>{{ mask(hub.tabName(tab)) }}</span>
+          <X
+            class="close"
+            aria-label="关闭资源标签"
+            @click.stop="hub.close(tab.key)"
+          />
+        </button>
+        <template #overlay>
+          <TabMenu :anchor="tab.key" resource />
+        </template>
+      </a-dropdown>
       <a-dropdown
         v-for="t in ws.tabs"
         :key="t.key"

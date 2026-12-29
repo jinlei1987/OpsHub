@@ -190,8 +190,34 @@ final class Browse {
         }
     }
 
+    private static Map<String, Object> oracleFields(Connection db, String object) throws SQLException {
+        int dot = object.indexOf('.');
+        if (dot < 1 || dot == object.length() - 1)
+            throw new IllegalArgumentException("请指定 Oracle 模式和对象名");
+        String owner = object.substring(0, dot), table = object.substring(dot + 1);
+        var md = db.getMetaData();
+        var keys = new HashSet<String>();
+        try (var pk = md.getPrimaryKeys(null, owner, table)) {
+            while (pk.next()) keys.add(pk.getString("COLUMN_NAME"));
+        }
+        var fields = new ArrayList<ColumnInfo>();
+        try (var rs = md.getColumns(null, owner, table, "%")) {
+            while (rs.next()) {
+                if (!owner.equals(rs.getString("TABLE_SCHEM"))
+                        || !table.equals(rs.getString("TABLE_NAME"))) continue;
+                String name = rs.getString("COLUMN_NAME"), type = rs.getString("TYPE_NAME");
+                fields.add(new ColumnInfo(name, type, type, rs.getString("REMARKS"),
+                        keys.contains(name), rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls,
+                        false, false));
+            }
+        }
+        if (fields.isEmpty()) throw new IllegalArgumentException("没有可见字段，请刷新目录或检查权限");
+        return Map.of("fields", fields, "indexes", List.of(), "references", List.of(), "ddl", "");
+    }
+
     static Map<String, Object> metadata(Connection db, Target target, String object)
             throws SQLException {
+        if (target.kind().equals("oracle")) return oracleFields(db, object);
         var t = Table.parse(target, object);
         db.setReadOnly(true);
         String schema = t.mysql() ? null : t.schema(),

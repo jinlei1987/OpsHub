@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod tianyue;
+#[cfg(windows)]
+mod tianyue_windows;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::PathBuf, sync::OnceLock, time::Duration};
@@ -41,6 +43,31 @@ fn component(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c))
 }
 impl Binding {
+    #[cfg(windows)]
+    fn xshell_id(&self, user: &str) -> String {
+        fingerprint(&[
+            "tianyue-win",
+            "Xshell",
+            &self.gateway,
+            &self.asset,
+            "SSH",
+            user,
+        ])
+    }
+    pub(crate) fn xshell_target(&self) -> bool {
+        self.source == "tianyue-win"
+            && self.service == "SSH"
+            && self.asset.parse::<std::net::Ipv4Addr>().is_ok()
+            && self.gateway.parse::<std::net::Ipv4Addr>().is_ok()
+            && self.target_id != self.session
+    }
+    #[cfg(windows)]
+    pub(crate) fn xshell_account(&self, user: &str) -> bool {
+        self.xshell_target() && self.target_id == self.xshell_id(user)
+    }
+    pub(crate) fn is_windows_ssh(&self) -> bool {
+        cfg!(windows) && self.source == "tianyue-win" && self.validate("ssh").is_ok()
+    }
     pub fn validate(&self, kind: &str) -> Result<()> {
         let key = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
         let protocol = self.service.to_ascii_lowercase();
@@ -55,11 +82,20 @@ impl Binding {
             }
             _ => protocol == kind,
         };
+        let valid_source = match self.source.as_str() {
+            "tianyue" | "generic" => self.service_port != 0,
+            #[cfg(windows)]
+            "tianyue-win" => {
+                kind == "ssh"
+                    && self.service_port == 0
+                    && (self.target_id == self.session || self.xshell_target())
+            }
+            _ => false,
+        };
         if !matches
-            || !matches!(self.source.as_str(), "tianyue" | "generic")
+            || !valid_source
             || !component(&self.asset)
             || !component(&self.gateway)
-            || self.service_port == 0
             || !key(&self.target_id)
             || !key(&self.session)
         {
@@ -79,29 +115,102 @@ impl Binding {
         format!("HostKeyAlias=opshub-{}", self.target_id)
     }
     pub fn description(&self) -> String {
+        if self.xshell_target() {
+            return format!("天玥 · Xshell · {} · SSH", self.asset);
+        }
+        if self.source == "tianyue-win" {
+            return format!(
+                "天玥 · {} · SSH 会话 {}",
+                self.asset,
+                self.session.get(..8).unwrap_or_default()
+            );
+        }
         format!(
             "堡垒机 {} · {} · {}:{}",
             self.gateway, self.asset, self.service, self.service_port
         )
     }
     fn select(&self, sessions: Vec<Session>) -> Result<u16> {
+        Ok(self.pick(&sessions)?.local_port)
+    }
+    fn pick<'a>(&self, sessions: &'a [Session]) -> Result<&'a Session> {
         let mut used = HashSet::new();
         if !sessions.iter().all(|s| used.insert(s.local_port)) {
             return Err(AMBIGUOUS.into());
         }
         let matches: Vec<_> = sessions
             .iter()
-            .filter(|s| self.same_target(&s.binding))
+            .filter(|s| {
+                self.same_target(&s.binding)
+                    || (self.source == "tianyue-win"
+                        && self.asset == "Xshell"
+                        && self.session == self.target_id
+                        && s.binding.xshell_target()
+                        && self.session == s.binding.session)
+            })
             .collect();
         match matches.as_slice() {
             [] => Err(CLOSED.into()),
-            [s] => Ok(s.local_port),
+            [s] => Ok(*s),
+            _ if self.xshell_target() => Err(AMBIGUOUS.into()),
             _ => matches
                 .iter()
                 .find(|s| s.binding.session == self.session)
-                .map(|s| s.local_port)
+                .copied()
                 .ok_or_else(|| AMBIGUOUS.into()),
         }
+    }
+    #[cfg(windows)]
+    pub(crate) fn verify_copy_session(&self, rows: &[Session], user: &str) -> Result<()> {
+        if !self.is_windows_ssh() || self.pick(rows)?.binding != *self {
+            return Err("天玥会话已变化，请重新选择后保存".into());
+        }
+        if self.xshell_target() && !self.xshell_account(user) {
+            return Err("Xshell 会话账号与原主机不同，不能沿用密码".into());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub(crate) fn xshell_upgrade(
+        &self,
+        sessions: &[Session],
+        name: &str,
+        user: &str,
+    ) -> Result<Option<(Binding, bool)>> {
+        if self.source != "tianyue-win" || self.asset != "Xshell" || self.session != self.target_id
+        {
+            return Ok(None);
+        }
+        let original = sessions.iter().find(|s| s.binding.session == self.session);
+        if let Some(s) = original {
+            return Ok(s
+                .binding
+                .xshell_account(user)
+                .then(|| (s.binding.clone(), false)));
+        }
+        // 旧版只存了会话摘要。名称只能提供候选地址，不能授权使用已存密码。
+        let Some((_, host)) = name.rsplit_once('-') else {
+            return Ok(None);
+        };
+        let mut candidates = sessions
+            .iter()
+            .filter(|s| s.binding.asset == host && s.binding.xshell_account(user));
+        let Some(s) = candidates.next() else {
+            return Ok(None);
+        };
+        if candidates.next().is_some() {
+            return Err(AMBIGUOUS.into());
+        }
+        Ok(Some((s.binding.clone(), true)))
+    }
+    #[cfg(windows)]
+    pub(crate) fn xshell_prompt(&self, user: &str) -> String {
+        format!("旧记录只保存了上一次会话。请向天玥核对以下连接信息。\n网关 {}\n目标 {}\n账号 {}\n确认后将沿用已保存的密码，今后同一目标变更端口时自动匹配。", self.gateway, self.asset, user)
+    }
+    #[cfg(windows)]
+    pub(crate) fn xshell_route(&self, rows: &[Session]) -> Result<(u16, Self)> {
+        let current = self.pick(rows)?;
+        Ok((current.local_port, current.binding.clone()))
     }
     pub async fn resolve(&self, kind: &str) -> Result<u16> {
         self.validate(kind)?;
@@ -277,6 +386,10 @@ async fn load(source: &str) -> Result<Vec<Session>> {
         match source {
             #[cfg(target_os = "macos")]
             "tianyue" => tianyue::sessions().await,
+            #[cfg(windows)]
+            "tianyue-win" => tokio::task::spawn_blocking(tianyue_windows::sessions)
+                .await
+                .map_err(|_| CLOSED)?,
             "generic" => generic().await,
             _ => Err("此平台暂不支持该堡垒机客户端，请使用通用实时映射".into()),
         }

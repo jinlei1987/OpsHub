@@ -46,6 +46,11 @@ pub struct Jobs {
     map: Mutex<HashMap<String, Arc<Job>>>,
     slots: Semaphore,
 }
+impl Jobs {
+    pub(crate) fn pending(&self) -> bool {
+        !self.map.lock().unwrap().is_empty()
+    }
+}
 impl Default for Jobs {
     fn default() -> Self {
         Self {

@@ -2,7 +2,8 @@ import { parentId } from "../api/database-scope";
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { Modal, message } from "ant-design-vue";
-import { names, targetLabel, type Binding } from "../api/client";
+import type { CloseScope } from "./workspace";
+import { emptyBinding, names, targetLabel, type Binding } from "../api/client";
 import { TerminalSquare, Boxes, Bot } from "lucide-vue-next";
 
 // 表单显式选择内置项目，空值仍表示尚未选择。资源树沿用原有的空归属。
@@ -14,6 +15,7 @@ export const icons = { ssh: TerminalSquare, docker: Boxes, model: Bot };
 export type Kind = keyof typeof labels;
 export interface Asset {
   bastion?: Binding;
+  plink?: boolean;
   id: string;
   project: string;
   env: string;
@@ -173,8 +175,9 @@ export const useOps = defineStore("ops", () => {
     commandTarget = ref<{ session: string; command: string }>();
   const diagnosticTarget = ref(""),
     logTarget = ref<{ engine: string; ids: string[] }>();
-  const dialog = ref<"rename" | "move" | "asset" | "">("");
+  const dialog = ref<"rename" | "move" | "asset" | "copy" | "">("");
   const editing = ref<Asset>(),
+    copySourceId = ref(""),
     moving = ref("");
   function overview(id = project.value) {
     project.value = id;
@@ -275,7 +278,7 @@ export const useOps = defineStore("ops", () => {
     const count = new Set(tab.paneHosts).size;
     return count > 1 ? title + " +" + (count - 1) : title;
   }
-  function close(id = page.value) {
+  function close(id = page.value, confirmed = false) {
     const tab = tabs.value.find((t) => t.key === id);
     if (!tab) return;
     const a = tab.asset;
@@ -291,7 +294,8 @@ export const useOps = defineStore("ops", () => {
         else overview();
       }
     };
-    if (live.value.includes(id) || a.kind === "model")
+    // 批量关闭已统一确认，不再逐个弹窗。
+    if (!confirmed && (live.value.includes(id) || a.kind === "model"))
       Modal.confirm({
         title: "关闭「" + tabName(tab) + "」？",
         content:
@@ -304,6 +308,47 @@ export const useOps = defineStore("ops", () => {
         onOk: finish,
       });
     else finish();
+  }
+  // 批量关闭的范围按当前标签顺序计算。
+  function closeTargets(id = page.value, scope: CloseScope) {
+    const index = tabs.value.findIndex((t) => t.key === id);
+    if (index < 0) return [];
+    return tabs.value.filter(
+      (_, i) =>
+        scope === "all" ||
+        (scope === "others"
+          ? i !== index
+          : scope === "left"
+            ? i < index
+            : scope === "right"
+              ? i > index
+              : i === index),
+    );
+  }
+  function closeScope(id = page.value, scope: CloseScope) {
+    const group = closeTargets(id, scope);
+    if (!group.length) return;
+    const running = group.filter((t) => live.value.includes(t.key)).length,
+      chats = group.filter((t) => t.asset.kind === "model").length;
+    // 当前标签最后关闭，切换到仍保留的相邻标签。
+    const shut = () =>
+      group
+        .slice()
+        .sort(
+          (a, b) => Number(a.key === page.value) - Number(b.key === page.value),
+        )
+        .forEach((t) => close(t.key, true));
+    if (!running && !chats) return shut();
+    Modal.confirm({
+      title: "关闭 " + group.length + " 个标签？",
+      content:
+        (running
+          ? "其中 " + running + " 个会话将断开，远程任务可能仍在运行。"
+          : "") + (chats ? "对话内容将在本机清空，已发送的请求无法撤回。" : ""),
+      okText: "关闭",
+      cancelText: "取消",
+      onOk: shut,
+    });
   }
   function database(id: string) {
     page.value = "";
@@ -342,6 +387,24 @@ export const useOps = defineStore("ops", () => {
       ? { ...a }
       : blank(kind, kind === "model" ? "" : defaultProject.value, env);
     dialog.value = "asset";
+  }
+  function copyHost(a: Asset) {
+    if (a.kind !== "ssh") return;
+    // 源主机 ID 仅供复制表单使用，不写入新资源。
+    copySourceId.value = a.id;
+    const draft = blank("ssh", a.project || DEMO_PROJECT_ID, a.env);
+    draft.name = a.name.slice(0, 61).replace(/[\uD800-\uDBFF]$/, "") + " 副本";
+    draft.host = a.host;
+    draft.port = a.port;
+    draft.user = a.user;
+    draft.plink = a.plink;
+    if (a.bastion) draft.bastion = emptyBinding(a.bastion.source);
+    if (a.ssh) {
+      const { mode, remember, reconnect, jump } = a.ssh;
+      draft.ssh = { mode, remember, reconnect, jump, keyPath: "" };
+    } else draft.ssh = undefined;
+    editing.value = draft;
+    dialog.value = "copy";
   }
   function describe(a: Asset): string {
     if (a.kind === "ssh") return a.user + "@" + targetLabel(a);
@@ -405,6 +468,7 @@ export const useOps = defineStore("ops", () => {
     selected,
     dialog,
     editing,
+    copySourceId,
     moving,
     overview,
     open,
@@ -416,8 +480,11 @@ export const useOps = defineStore("ops", () => {
     consumeConnect,
     tabName,
     close,
+    closeTargets,
+    closeScope,
     database,
     edit,
+    copyHost,
     describe,
     caption,
     move,

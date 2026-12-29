@@ -26,6 +26,8 @@ const STORE: &str = "dev.datahub.models";
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Asset {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plink: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bastion: Option<crate::bastion::Binding>,
     id: String,
@@ -89,6 +91,13 @@ impl Asset {
     }
     fn check(&self) -> Result<()> {
         valid_name(&self.name)?;
+        if self.plink
+            && (self.kind != "ssh"
+                || self.ssh.is_some()
+                || !self.bastion.as_ref().is_some_and(|b| b.is_windows_ssh()))
+        {
+            return Err("Plink 交互登录仅适用于 Windows 天玥 SSH 会话".into());
+        }
         if let Some(opts) = &self.ssh {
             if self.kind != "ssh" {
                 return Err("资源类型与 SSH 参数不匹配".into());
@@ -134,7 +143,7 @@ impl Asset {
                 && (!self.endpoint.is_empty()
                     || !self.provider.is_empty()
                     || !self.model.is_empty()
-                    || self.ssh.is_none() && !self.key_ref.is_empty())
+                    || self.ssh.is_none() && !self.plink && !self.key_ref.is_empty())
         {
             return Err("资源参数与类型不一致".into());
         }
@@ -211,6 +220,7 @@ pub async fn asset_save(
     mut asset: Asset,
     secret: String,
     forget: bool,
+    copy_password_from: Option<String>,
 ) -> Result<String> {
     project_keys::guard(&asset.project)?;
     let key = if asset.id.is_empty() {
@@ -219,7 +229,21 @@ pub async fn asset_save(
         uuid(&asset.id)?
     };
     let repo = crate::repository::Repository(service.db.0.clone());
-    if asset.ssh.is_some() {
+    if copy_password_from.is_some() {
+        if !asset.id.is_empty() || !asset.plink || forget || !secret.is_empty() {
+            return Err("仅新建天玥 Plink 副本时可沿用原密码".into());
+        }
+        asset.check()?;
+        #[cfg(windows)]
+        {
+            let rows = crate::bastion::bastion_sessions("tianyue-win".into(), "ssh".into()).await?;
+            asset
+                .bastion
+                .as_ref()
+                .ok_or("请选择天玥会话")?
+                .verify_copy_session(&rows, &asset.user)?;
+        }
+    } else if asset.ssh.is_some() {
         audited(
             "ssh_verify",
             key,
@@ -236,12 +260,53 @@ pub async fn asset_save(
     }
     let links = links.inner().clone();
     let r = tauri::async_runtime::spawn_blocking(move || {
-        save(&links, &repo, asset, key, &secret, forget)
+        let copied = copy_password_from
+            .as_deref()
+            .map(|id| plink_copy_secret(&repo, id, &asset))
+            .transpose()?;
+        let secret = match &copied {
+            Some(bytes) => std::str::from_utf8(bytes).map_err(|_| "原主机密码无效")?,
+            None => &secret,
+        };
+        save(&links, &repo, asset, key, secret, forget)
     })
     .await
     .map_err(|_| "保存资源失败")?;
     audited("asset_save", key, r)?;
     Ok(key.to_string())
+}
+fn plink_copy_secret(
+    repo: &crate::repository::Repository,
+    id: &str,
+    target: &Asset,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let source = repo.asset(id, "ssh")?;
+    let project = if target.project == repository::DEMO_PROJECT_ID {
+        ""
+    } else {
+        &target.project
+    };
+    if !source.plink
+        || source.project != project
+        || source.env != target.env
+        || source.user != target.user
+        || !target.plink
+        || !target.id.is_empty()
+    {
+        return Err("只能在同项目、同环境、同账号的天玥主机间复制密码".into());
+    }
+    // 用新的凭据引用重新加密，原主机忘记密码时不会删除副本密码。
+    let missing = "原主机密码不可用，请重新输入 SSH 密码";
+    if source.key_ref.is_empty() {
+        return Err(missing.into());
+    }
+    let bytes = zeroize::Zeroizing::new(
+        project_keys::get(project, managed::STORE, &source.key_ref).map_err(|_| missing)?,
+    );
+    if bytes.is_empty() {
+        return Err(missing.into());
+    }
+    Ok(bytes)
 }
 fn save(
     links: &managed::Links,
@@ -254,17 +319,23 @@ fn save(
     // 引用只能从数据库内同一身份的旧记录恢复，取消记住时不能携带旧引用。
     asset.key_ref.clear();
     asset.check()?;
-    if asset.ssh.is_none()
-        && !secret.is_empty()
-        && (asset.kind != "model"
+    if asset.plink {
+        if !secret.is_empty()
+            && (forget || secret.len() > 1024 || secret.chars().any(char::is_control))
+        {
+            return Err("Plink 密码不能含控制字符或超过 1024 字节".into());
+        }
+    } else if asset.ssh.is_none() && !secret.is_empty() {
+        if asset.kind != "model"
             || forget
             || secret.len() > 2048
-            || !secret.bytes().all(|v| v.is_ascii_graphic()))
-    {
-        return Err("API Key 格式无效".into());
-    }
-    if asset.ssh.is_none() && !secret.is_empty() && !llm::allow_key(&llm::url(&asset, false)?) {
-        return Err("携带 API Key 的远程接口需使用 HTTPS".into());
+            || !secret.bytes().all(|v| v.is_ascii_graphic())
+        {
+            return Err("API Key 格式无效".into());
+        }
+        if !llm::allow_key(&llm::url(&asset, false)?) {
+            return Err("携带 API Key 的远程接口需使用 HTTPS".into());
+        }
     }
     let old = if asset.id.is_empty() {
         None
@@ -279,7 +350,7 @@ fn save(
     let remember = asset
         .ssh
         .as_ref()
-        .map_or(asset.kind == "model", |o| o.remember);
+        .map_or(asset.kind == "model" || asset.plink, |o| o.remember);
     if asset.ssh.as_ref().is_some_and(|o| o.fingerprint.is_empty()) {
         return Err("请先验证 SSH 主机".into());
     }

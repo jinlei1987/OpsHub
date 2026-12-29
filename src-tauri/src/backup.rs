@@ -31,6 +31,21 @@ pub struct Jobs {
     active: Mutex<Option<(String, Option<oneshot::Sender<()>>)>>,
     plan: Mutex<Option<Plan>>,
 }
+impl Jobs {
+    // 安装期间阻止调度器启动新备份，已在运行的备份优先完成。
+    pub(crate) fn reserve_update(&self) -> bool {
+        let mut slot = self.active.lock().unwrap();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(("app-update".into(), None));
+        true
+    }
+
+    pub(crate) fn release_update(&self) {
+        *self.active.lock().unwrap() = None;
+    }
+}
 struct Plan {
     token: String,
     at: Instant,

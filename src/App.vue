@@ -56,7 +56,7 @@ import ScriptRunner from "./modules/ScriptRunner.vue";
 import Results from "./modules/Results.vue";
 import TableDesigner from "./modules/TableDesigner.vue";
 import SqlEditor, { releaseModels } from "./components/SqlEditor.vue";
-import { version } from "../package.json";
+import AppUpdate from "./modules/app-update.vue";
 import icon from "../src-tauri/icons/opshub.svg";
 import { useOps } from "./stores/ops";
 import { mask } from "./api/privacy";
@@ -181,7 +181,8 @@ function keydown(e: KeyboardEvent) {
   } else if (key === "n") side.value?.newConnection();
   else if (key === "t") e.shiftKey ? ws.reopen() : openQuery();
   else if (key === "w" && hub.page) {
-    if (hub.selected) hub.close();
+    if (hub.selected)
+      e.shiftKey ? hub.closeScope(hub.page, "all") : hub.close();
     else if (ws.tab) ws.activateTab(ws.active);
   } else if (key === "w") ws.close(ws.active, e.shiftKey ? "all" : "current");
   else if (key === "b") sidebar.value = !sidebar.value;
@@ -259,7 +260,8 @@ onMounted(async () => {
       if (blocked()) return;
       if (payload === "restore") ws.reopen();
       else if (hub.page) {
-        if (hub.selected) hub.close();
+        if (hub.selected)
+          payload === "all" ? hub.closeScope(hub.page, "all") : hub.close();
         else if (ws.tab) ws.activateTab(ws.active);
       } else ws.close(ws.active, payload === "all" ? "all" : "current");
     }).catch(() => undefined);
@@ -611,7 +613,7 @@ onBeforeUnmount(() => {
             }}</span>
           </template>
         </template>
-        <span class="rule" /><span title="OpsHub 版本">v{{ version }}</span>
+        <span class="rule" /><AppUpdate :pending="dirty" />
       </footer>
     </div>
     <Center ref="center" />

@@ -68,6 +68,7 @@ if (!publicBuild)
 artifact("org.postgresql", "postgresql", "42.7.15", "drivers/postgres");
 if (!publicBuild)
   for (const [kind, location] of Object.entries({
+    oracle: "",
     dm: "com/dameng/DmJdbcDriver18/8.1.3.140/DmJdbcDriver18-8.1.3.140.jar",
     kingbase: "cn/com/kingbase/kingbase8/9.0.1/kingbase8-9.0.1.jar",
     gbase8a: "",

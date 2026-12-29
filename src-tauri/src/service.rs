@@ -57,7 +57,6 @@ impl Service {
             || (matches!(
                 action,
                 "browse"
-                    | "metadata"
                     | "diagnostic"
                     | "directory"
                     | "schema_snapshot"
@@ -69,6 +68,8 @@ impl Service {
                     | "estimate"
                     | "script"
             ) && !matches!(p.kind.as_str(), "postgres" | "mysql"))
+            || (action == "metadata"
+                && !matches!(p.kind.as_str(), "mysql" | "postgres" | "oracle"))
             || (action == "describe"
                 && (!matches!(p.kind.as_str(), "mysql" | "postgres")
                     || text.is_empty()

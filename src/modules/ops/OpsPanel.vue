@@ -6,6 +6,7 @@ import {
   Activity,
   LoaderCircle,
   Plus,
+  Copy,
   Pencil,
   Database,
   ChevronRight,
@@ -165,6 +166,9 @@ function query(c: Connection) {
           <button title="移至项目" @click="hub.move(a.id)"><Layers3 /></button>
           <button title="编辑资源" @click="hub.edit(a.kind, a)">
             <Pencil />
+          </button>
+          <button v-if="a.kind === 'ssh'" title="复制主机" @click="hub.copyHost(a)">
+            <Copy />
           </button>
           <button @click="hub.open(a)">打开<ChevronRight /></button>
         </div>

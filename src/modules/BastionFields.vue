@@ -6,7 +6,7 @@ import {
   Button as AButton,
 } from "ant-design-vue";
 import { RefreshCw } from "lucide-vue-next";
-import { api, windows, type Binding, bindingLabel } from "../api/client";
+import { api, windows, type Binding, bindingLabel, emptyBinding, isXshellTarget } from "../api/client";
 import { mask } from "../api/privacy";
 
 const props = defineProps<{ kind: string; disabled: boolean }>();
@@ -14,26 +14,22 @@ const binding = defineModel<Binding>();
 const sessions = ref<{ binding: Binding; localPort: number }[]>([]);
 const busy = ref(false),
   error = ref("");
-const sources = [
+const sources = computed(() => [
+  ...(windows && props.kind === "ssh"
+    ? [{ value: "tianyue-win", label: "天玥 · SSH" }]
+    : []),
   ...(!windows ? [{ value: "tianyue", label: "天玥 · Bastion" }] : []),
   { value: "generic", label: "通用实时映射" },
-];
+]);
 let sequence = 0;
 function changeSource(source: string) {
-  binding.value = {
-    source,
-    asset: "",
-    gateway: "",
-    service: "",
-    servicePort: 0,
-    targetId: "",
-    session: "",
-  };
+  binding.value = emptyBinding(source);
 }
 const selected = computed(() => {
   const b = binding.value;
   if (!b?.session) return;
   const hits = sessions.value.filter((s) => s.binding.targetId === b.targetId);
+  if (isXshellTarget(b) && hits.length > 1) return undefined;
   return hits.length === 1 ? hits[0].binding.session : b.session;
 });
 const options = computed(() => {
@@ -42,7 +38,7 @@ const options = computed(() => {
     label: mask(bindingLabel(s.binding)) + " → " + s.localPort,
   }));
   const b = binding.value;
-  if (b?.session && !rows.some((r) => r.value === selected.value))
+  if (b?.session && selected.value && !rows.some((r) => r.value === selected.value))
     rows.unshift({
       value: b.session,
       label: mask(bindingLabel(b)) + " · 上次选择",
@@ -130,6 +126,12 @@ watch([() => binding.value?.source, () => props.kind], refresh, {
         class="failure"
         >原会话失效或有多个匹配项，请在堡垒机打开服务后重新选择。</small
       >
+      <small v-if="isXshellTarget(binding)">
+        已识别天玥网关 {{ mask(binding.gateway) }}，同一主机和账号重新打开 Xshell 后自动匹配新端口。
+      </small>
+      <small v-else-if="binding.source === 'tianyue-win'">
+        暂未识别固定目标。请保持天玥启动的 Xshell 在线，核对端口后刷新。
+      </small>
     </template>
   </div>
 </template>

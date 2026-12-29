@@ -4,8 +4,11 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 pub fn workspace_dirty(dirty: bool) {
     PENDING.store(dirty, Ordering::Release)
 }
+pub fn pending() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
 pub fn can_leave() -> bool {
-    if !PENDING.load(Ordering::Acquire) {
+    if !pending() {
         return true;
     }
     let confirmed = rfd::MessageDialog::new()

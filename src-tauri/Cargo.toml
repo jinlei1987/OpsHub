@@ -1,12 +1,14 @@
 [package]
 name = "datahub"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tauri-plugin-updater = "=2.14.1"
+semver = "1"
 x509-parser = "=0.18.0"
 base64 = "=0.22.1"
 tauri = { version = "2", features = [] }
@@ -25,6 +27,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 uuid = {version = "1", features = ["v4"] }
 rfd = "0.15"
 ring = "0.17"
+dunce = "1"
 zeroize = "1.9.2"
 portable-pty = "0.9.0"
 russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "key-ecdsa", "key-rsa", "key-encryption", "kex-ecdh"] }
@@ -38,6 +41,7 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_Pipes"] }
 keyring = { version = "=3.6.3", features = ["windows-native"] }
 
 [profile.dev]

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.Properties;
 
 record Target(
@@ -39,6 +40,15 @@ record Target(
         return switch (kind) {
             case "mysql" -> "jdbc:mysql://" + endpoint;
             case "postgres" -> "jdbc:postgresql://" + endpoint;
+            case "oracle" -> {
+                if (!database.matches("[A-Za-z0-9_.$-]{1,128}"))
+                    throw new IllegalArgumentException("请检查 Oracle 服务名或 SID");
+                yield switch (server) {
+                    case "service" -> "jdbc:oracle:thin:@//" + endpoint;
+                    case "sid" -> "jdbc:oracle:thin:@" + host + ":" + port + ":" + database;
+                    default -> throw new IllegalArgumentException("请选择 Oracle 服务名或 SID");
+                };
+            }
             case "dm" -> "jdbc:dm://" + host + ":" + port;
             case "kingbase" -> "jdbc:kingbase8://" + endpoint;
             case "gbase8a" -> "jdbc:gbase://" + endpoint;
@@ -54,6 +64,24 @@ record Target(
 
     Connection connect(String password) throws SQLException {
         return connect(password, false);
+    }
+
+    String checkedSchema(Connection connection) throws SQLException {
+        String current;
+        try {
+            current = connection.getSchema();
+        } catch (SQLFeatureNotSupportedException | AbstractMethodError unavailable) {
+            current = null;
+        } catch (SQLException ex) {
+            // 部分金仓驱动仅通过 SQLState 报告不支持该接口，连接异常仍需向上抛出。
+            if (!kind.equals("kingbase") || !"0A000".equals(ex.getSQLState())) throw ex;
+            current = null;
+        }
+        // 金仓旧驱动允许在根连接平铺目录，但显式指定模式时必须验证，不能退回默认模式。
+        if (!schema.isEmpty() && !schema.equals(current))
+            throw new IllegalArgumentException("无法切换到指定模式");
+        if (kind.equals("kingbase") && current != null && current.isBlank()) return null;
+        return current;
     }
 
     Connection connect(String password, boolean cursor) throws SQLException {
@@ -72,10 +100,13 @@ record Target(
             props.setProperty("socketTimeout", "18");
         } else if (tls) {
             throw new IllegalArgumentException("此驱动尚未接入证书验证");
+        } else if (kind.equals("oracle")) {
+            props.setProperty("oracle.net.CONNECT_TIMEOUT", "5000");
+            props.setProperty("oracle.jdbc.ReadTimeout", "18000");
         }
         DriverManager.setLoginTimeout(6);
         Connection connection = DriverManager.getConnection(url(), props);
-        if (kind.equals("postgres") && !schema.isEmpty()) {
+        if ((kind.equals("postgres") || kind.equals("kingbase")) && !schema.isEmpty()) {
             // 每次请求都新建 JDBC 连接，未限定对象名也必须使用该标签选定的模式。
             try (var ps =
                     connection.prepareStatement(
@@ -87,8 +118,7 @@ record Target(
                 try (var rs = ps.executeQuery()) {
                     if (!rs.next()) throw new IllegalArgumentException("模式不存在或无访问权限，请刷新目录");
                 }
-                if (!schema.equals(connection.getSchema()))
-                    throw new IllegalArgumentException("无法切换到指定模式");
+                checkedSchema(connection);
             } catch (SQLException | RuntimeException ex) {
                 try {
                     connection.close();

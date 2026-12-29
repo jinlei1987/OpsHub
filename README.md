@@ -5,7 +5,7 @@
 <p align="center">按项目管理数据库、SSH 主机与 Docker 的桌面运维工作台</p>
 <p align="center">
   <a href="https://jinlei1987.github.io/OpsHub/">产品官网</a> ·
-  <a href="#下载安装">下载正式版 v0.9.0</a> ·
+  <a href="#下载安装">下载正式版 v0.10.0</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="docs/guide.md">使用指南</a> ·
   <a href="docs/plan.md">开发计划</a> ·
@@ -15,7 +15,7 @@
 
 在一个项目里找到数据库、服务器和 Docker 引擎。先查容器日志，再打开 SSH 终端排查，切回查询页时，之前的结果还在。无需部署 OpsHub 服务端，打开内置「零售示例」即可离线试用。
 
-**[v0.9.0 正式版更新说明](docs/0.9.0.md)**　从项目概览查看故障时间线，检查主从复制、主机趋势和容器发布前后的变化。升级前请保存草稿、处理事务，退出旧版并[备份工作区](docs/guide.md#升级与回退)。
+**[v0.10.0 正式版更新说明](docs/0.10.0.md)**　新增 Oracle 只读连接、驱动扫描和下载、金仓模式目录、Xshell 导入、Windows 天玥 SSH 和资源标签批量关闭。升级前请保存草稿、处理事务，退出旧版并[备份工作区](docs/guide.md#升级与回退)。
 
 | 入口 | 可以做什么 |
 | --- | --- |
@@ -28,16 +28,18 @@
 
 ## 下载安装
 
-以下安装包均为 **OpsHub v0.9.0**。安装包内含 Java 17，离线试用示例库无需安装 Java、Docker 或数据库服务。
+以下安装包均为 **OpsHub v0.10.0**。安装包内含 Java 17，离线试用示例库无需安装 Java、Docker 或数据库服务。
 
 | 平台 | 安装包 | 安装方法 |
 | --- | --- | --- |
-| macOS 13 及以上 · Apple Silicon | [下载 ARM64 DMG](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-macOS-arm64.dmg) | 打开磁盘映像，将 OpsHub 拖到「应用程序」 |
-| Windows · x64 | [下载 x64 EXE](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/OpsHub-0.9.0-Windows-x64-setup.exe) | 运行安装向导，缺少 WebView2 时需联网安装该组件 |
+| macOS 13 及以上 · Apple Silicon | [下载 ARM64 DMG](https://github.com/jinlei1987/OpsHub/releases/download/v0.10.0/OpsHub-0.10.0-macOS-arm64.dmg) | 打开磁盘映像，将 OpsHub 拖到「应用程序」 |
+| Windows · x64 | [下载 x64 EXE](https://github.com/jinlei1987/OpsHub/releases/download/v0.10.0/OpsHub-0.10.0-Windows-x64-setup.exe) | 运行安装向导，缺少 WebView2 时需联网安装该组件 |
 
-[发布说明与源码](https://github.com/jinlei1987/OpsHub/releases/tag/v0.9.0) · [下载 SHA-256 校验文件](https://github.com/jinlei1987/OpsHub/releases/download/v0.9.0/SHA256SUMS.txt)
+[发布说明与源码](https://github.com/jinlei1987/OpsHub/releases/tag/v0.10.0) · [下载 SHA-256 校验文件](https://github.com/jinlei1987/OpsHub/releases/download/v0.10.0/SHA256SUMS.txt)
 
 Mac 版使用本地临时签名，未经 Apple 公证。Windows 安装包未签名。系统可能提示无法验证开发者或发布者，请核对下载来源和文件校验值。
+
+**检查更新**　从旧版升级到 v0.10.0 需先手动安装。此后点击右下角「检查更新」查看最新正式版，点击「立即更新」并确认后才下载安装。启动时不会自动检查。
 
 ## 界面预览
 
@@ -90,13 +92,24 @@ Mac 版使用本地临时签名，未经 Apple 公证。Windows 安装包未签�
 | 数据库 | 公开安装包 | 可用范围 |
 | --- | --- | --- |
 | PostgreSQL | 已带 JDBC 驱动 | 查询、表数据编辑、表设计、数据传输 |
+| Oracle | 需导入 Oracle JDBC Thin（ojdbc11） | 当前模式的表、视图、字段、只读查询 |
 | Redis | 直接连接 | 浏览键、查看 TTL、编辑字符串、受保护的单键删除和恢复 |
 | MongoDB | 直接连接 | 文档查询、投影、排序、索引管理 |
-| MySQL | 需导入 MySQL Connector/J | 查询、表数据编辑、表设计、数据传输 |
-| 达梦 DM8、人大金仓 KingbaseES V8 | 需导入对应 JDBC 驱动 | 对象浏览、受限只读查询 |
+| MySQL | 可在应用内下载，或导入 MySQL Connector/J | 查询、表数据编辑、表设计、数据传输 |
+| 达梦 DM8、人大金仓 KingbaseES V8 | 可在应用内下载，或导入对应 JDBC 驱动 | 对象浏览、受限只读查询 |
 | GBase 8a、8s、8c | 需导入对应 JDBC 驱动 | 8s 已验证驱动加载和地址格式，三个版本均待真库验证 |
 
-**导入驱动**时，在「新建连接」中选好数据库类型，点「驱动版本」旁的「管理」，选择或拖入厂商提供的独立 JAR。核对来源、类名和摘要后点「信任并加载」。驱动会在本机执行，请只使用可信文件。「测试加载」检查驱动，「测试连接」才会登录数据库。详见[驱动管理与连接设置](docs/guide.md#编辑连接和管理驱动)。
+**在线下载**：在「新建连接」中选好数据库类型，点「驱动版本」旁的「管理」，再点「从 Maven 下载」，选择仓库（Maven 中央仓库或阿里云镜像）和版本后下载。推荐版本与内置校验值比对，其他版本与仓库发布的校验值比对，下载后仍需点「信任并加载」。
+
+**导入驱动**时，在同一个窗口选择或拖入厂商提供的独立 JAR。核对来源、类名和摘要后点「信任并加载」。驱动会在本机执行，请只使用可信文件。「测试加载」检查驱动，「测试连接」才会登录数据库。详见[驱动管理与连接设置](docs/guide.md#编辑连接和管理驱动)。
+
+### Oracle 连接
+
+在「新建连接」选择 Oracle，填写主机和端口（默认 1521）。根据管理员提供的信息选择「服务名 (Service Name)」或「SID」，分别填入服务名（例如 ORCLPDB1）或实例标识（例如 ORCL）。使用最小权限的只读账号，点击「测试连接」。可用 `SELECT 1 FROM dual` 验证查询，右键表或视图可查看字段。
+
+支持 Thin TCP 用户名密码连接，不支持 Wallet、TCPS、写入和表设计。需要加密传输时请使用受信任的 SSH 隧道。可以在驱动管理中导入独立 ojdbc11 JAR。本地构建可在运行 `pnpm jdbc` 前设置 `ORACLE_JDBC_JAR` 为驱动绝对路径。公开构建不附带 Oracle 驱动。
+
+在「驱动管理」点「自动扫描」，按当前版本、默认版本、内置版本和其他已信任版本的顺序测试，首个成功的驱动会自动用于当前表单。未找到可用版本时检查下载目录，Oracle 还会检查 `ORACLE_HOME/jdbc/lib` 和用户 Maven 仓库中的 ojdbc11、ojdbc8、ojdbc17。按修改时间从新到旧预检最多 8 个匹配文件，确认来源和摘要后再加载。扫描不会连接数据库或更改已有连接的默认版本。
 
 ## 常用操作
 

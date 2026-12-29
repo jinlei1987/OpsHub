@@ -884,6 +884,7 @@ pub async fn docker_terminal(
             output,
             cmd,
         )
+        .map(|_| ())
     }
     .await;
     audit("docker_terminal", key, r.is_ok());

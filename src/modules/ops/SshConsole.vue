@@ -422,7 +422,9 @@ const tools = [
       }}</span>
     </button>
     <span class="spacer" /><small>{{
-      !focused?.ssh
+      focused?.plink
+        ? "Plink · 仅交互终端"
+        : !focused?.ssh
         ? "系统 OpenSSH · 文件和监控请切换到密码或指定私钥"
         : "终端命令直接执行，无法撤销"
     }}</small>

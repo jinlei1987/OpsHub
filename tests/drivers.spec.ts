@@ -23,6 +23,7 @@ test.beforeEach(async ({ page }) => {
     const items = [builtin];
     let defaultId = "";
     let drop = () => {};
+    let pending = custom;
     Object.assign(window, {
       isTauri: true,
       simulateDrop: () => drop(),
@@ -54,8 +55,39 @@ test.beforeEach(async ({ page }) => {
                 items:
                   args.kind === "gbase8a" ? items.filter((d) => d.id) : items,
                 defaultId,
+                downloadable: args.kind === "mysql",
               });
+            case "driver_versions":
+              if (args.kind !== "mysql") break;
+              return {
+                coordinate: "com.mysql:mysql-connector-j",
+                versions: [
+                  { version: "9.1.0", recommended: true },
+                  { version: "8.0.33", recommended: false },
+                ],
+              };
+            case "driver_download":
+              if (
+                args.kind !== "mysql" ||
+                args.source !== "aliyun" ||
+                !args.progress
+              )
+                throw Error("参数错误");
+              pending = {
+                ...builtin,
+                id: "b".repeat(64),
+                version: args.version,
+                source: `maven.aliyun.com · com.mysql:mysql-connector-j:${args.version} · 与内置校验值一致`,
+              };
+              return {
+                token: "fixture",
+                info: pending,
+                file: `mysql-connector-j-${args.version}.jar`,
+              };
+            case "driver_download_cancel":
+              return;
             case "driver_inspect":
+              pending = custom;
               return {
                 token: "fixture",
                 info: custom,
@@ -63,17 +95,25 @@ test.beforeEach(async ({ page }) => {
               };
             case "driver_import":
               if (args.token !== "fixture") throw Error();
-              items.push(custom);
-              return custom.id;
+              items.push(pending);
+              return pending.id;
             case "driver_default":
               defaultId = args.id;
               return;
             case "driver_remove":
-              if (args.id === custom.id && defaultId !== custom.id) items.pop();
+              if (defaultId !== args.id)
+                items.splice(
+                  items.findIndex((d) => d.id === args.id),
+                  1,
+                );
               return;
             case "driver_test":
-              if (args.id === custom.id) return { driver: "Connector/J" };
+              if (args.id) return { driver: "Connector/J" };
+              if (args.kind === "oracle" && args.id === "")
+                return { driver: "oracle.jdbc.OracleDriver" };
               break;
+            case "driver_scan":
+              return { token: "fixture", info: custom, file: "scanned.jar" };
             case "update_connection":
               if (
                 args.id !== "p" ||
@@ -95,6 +135,38 @@ test.beforeEach(async ({ page }) => {
   });
   await page.goto("/");
   await expect(page.getByTitle("订单库")).toBeVisible();
+});
+
+test("Oracle 扫描自动选用可加载的驱动，首次发现外部包要确认", async ({
+  page,
+}) => {
+  await page.getByTitle("新建连接", { exact: true }).first().click();
+  await page.locator(".kinds").getByText("Oracle", { exact: true }).click();
+  await expect(page.getByRole("spinbutton", { name: /端口/ })).toHaveValue(
+    "1521",
+  );
+  await expect(page.getByPlaceholder("例如 ORCLPDB1")).toBeVisible();
+  await page.getByText("服务名 (Service Name)", { exact: true }).click();
+  await page
+    .locator(".ant-select-item-option:visible")
+    .getByText("SID", { exact: true })
+    .click();
+  await expect(
+    page.getByPlaceholder("例如 ORCL", { exact: true }),
+  ).toBeVisible();
+  const manage = () => page.getByRole("button", { name: "管理驱动" }).click();
+  await manage();
+  await page.getByText("自动扫描").click();
+  await expect(
+    page.getByText("已加载并选用 oracle.jdbc.OracleDriver"),
+  ).toBeVisible();
+  await page.getByText("使用此版本").click();
+  await page.getByText("GBase 8a", { exact: true }).click();
+  await manage();
+  await page.getByText("自动扫描").click();
+  await expect(page.locator(".manager")).toContainText("scanned.jar");
+  await expect(page.getByText("信任并加载")).toBeVisible();
+  await expect(page.getByText("创建并连接")).toBeDisabled();
 });
 
 test("预检、取消、拖入确认、测试、设默认和移除本机版本", async ({ page }) => {
@@ -215,6 +287,51 @@ test("未内置驱动的类型允许导入，也能取消默认并移除最后�
   await manager.getByText("确认移除").click();
   await expect(manager).toContainText("尚未安装");
   await expect(page.getByText("创建并连接")).toBeDisabled();
+});
+
+test("从 Maven 下载：切换镜像、选版本，下载后仍需信任并加载", async ({
+  page,
+}) => {
+  await page.getByTitle("新建连接", { exact: true }).first().click();
+  await page.getByRole("button", { name: "管理驱动" }).click();
+  const manager = page.locator(".manager");
+  await manager.getByRole("button", { name: /从 Maven 下载/ }).click();
+  const picked = manager.locator(".ant-select-selection-item");
+  await expect(picked.filter({ hasText: "9.1.0（推荐）" })).toBeVisible();
+  await expect(manager).toContainText("com.mysql:mysql-connector-j:9.1.0");
+  // 默认使用中央仓库，切换镜像后重新读取版本列表。
+  await expect(picked.filter({ hasText: "Maven 中央仓库" })).toBeVisible();
+  await manager.locator(".ant-select").first().click();
+  await page
+    .locator(".ant-select-item-option:visible")
+    .filter({ hasText: "阿里云镜像" })
+    .click();
+  await expect(picked.filter({ hasText: "阿里云镜像" })).toBeVisible();
+  await manager.getByRole("button", { name: /^\s*下\s*载\s*$/ }).click();
+  await expect(manager.getByText("确认信任此 JDBC 驱动？")).toBeVisible();
+  await expect(manager).toContainText("mysql-connector-j-9.1.0.jar");
+  await expect(manager).toContainText("maven.aliyun.com");
+  await expect(manager).toContainText("与内置校验值一致");
+  await manager.getByText("信任并加载").click();
+  const downloaded = manager.locator("article").filter({ hasText: "bbbbbbbb" });
+  await expect(downloaded).toContainText("自定义 · 9.1.0");
+  await expect(
+    page.locator(".driver-field .ant-select-selection-item"),
+  ).toHaveText("9.1.0 · 自定义");
+  await downloaded.getByText("测试加载").click();
+  await expect(page.getByText("加载成功 · Connector/J")).toBeVisible();
+  await manager.screenshot({ path: ".test-results/drivers-maven.png" });
+});
+
+test("厂商驱动只提示导入，不提供下载入口", async ({ page }) => {
+  await page.getByTitle("新建连接", { exact: true }).first().click();
+  await page.getByText("GBase 8a", { exact: true }).click();
+  await page.getByRole("button", { name: "管理驱动" }).click();
+  const manager = page.locator(".manager");
+  await expect(manager).toContainText("需从厂商获取后导入");
+  await expect(
+    manager.getByRole("button", { name: /从 Maven 下载/ }),
+  ).toHaveCount(0);
 });
 
 test("悬停图标可点击，更多与右键均可移除，取消保留本机连接", async ({

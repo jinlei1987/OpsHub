@@ -31,6 +31,11 @@ struct Session {
     points: Vec<u64>,
 }
 impl Pool {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.lock().unwrap().values().any(|slot| {
+            slot.as_ref().is_none_or(|s| s.manual || s.ticket.is_some())
+        })
+    }
     pub(crate) fn active(&self, id: &str) -> bool {
         self.0
             .lock()

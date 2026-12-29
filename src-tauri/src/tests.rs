@@ -38,6 +38,29 @@ pub(crate) fn service() -> Service {
     }
 }
 #[test]
+fn oracle_profile() {
+    let mut p = profile("oracle", 1521);
+    p.server = "service".into();
+    p.database = "orcl.example.com".into();
+    assert!(p.validate().is_err());
+    p.read_only = true;
+    assert!(p.validate().is_ok());
+    p.server = "sid".into();
+    p.database = "ORCL".into();
+    assert!(p.validate().is_ok());
+    p.server = "unknown".into();
+    assert!(p.validate().is_err());
+    p.server = "service".into();
+    for invalid in ["", "ORCL?x=1", "a/b", "orcl:1521", "(SID=orcl)"] {
+        p.database = invalid.into();
+        assert!(p.validate().is_err());
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let driver = temp.path().join("oracle.jar");
+    std::fs::write(temp.path().join("oraclepki.jar"), []).unwrap();
+    assert!(adapters::java(temp.path(), Some(&driver), "test").is_err());
+}
+#[test]
 fn validate_inputs() {
     let mut p = profile("mysql", 3306);
     assert!(p.validate().is_ok());
@@ -700,10 +723,77 @@ fn edit_keeps_identity_and_isolates_secrets() {
     std::fs::remove_file(svc.db.0).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn jdbc_classpath_accepts_extended_windows_paths() {
+    let root = std::path::Path::new(r"\\?\D:\Projects\OpsHub\src-tauri\target\debug\resources");
+    let driver = std::path::Path::new(
+        r"\\?\D:\同步软件\公司\安装\Linux_Kingbase_V8R6\jdbc\jdbc-x86\kingbase8-8.6.0.jar",
+    );
+    let command = crate::adapters::java(root, Some(driver), "dev.datahub.jdbc.Bridge").unwrap();
+    let classpath = command
+        .as_std()
+        .get_args()
+        .nth(4)
+        .unwrap()
+        .to_string_lossy();
+    assert_eq!(
+        classpath,
+        r"D:\Projects\OpsHub\src-tauri\target\debug\resources\lib\*;D:\同步软件\公司\安装\Linux_Kingbase_V8R6\jdbc\jdbc-x86\kingbase8-8.6.0.jar"
+    );
+}
+
+#[test]
+fn jdbc_startup_failure_preserves_diagnostics() {
+    #[cfg(windows)]
+    let status = std::os::windows::process::ExitStatusExt::from_raw(1);
+    #[cfg(unix)]
+    let status = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+    let failure = |stderr: &[u8]| {
+        crate::adapters::parse_jdbc_output(std::process::Output {
+            status,
+            stdout: vec![],
+            stderr: stderr.to_vec(),
+        })
+        .unwrap_err()
+    };
+    let error = failure(b"java.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\n");
+    assert!(error.contains("1"), "缺少 Java 退出码：{error}");
+    assert!(
+        error.contains("ClassNotFoundException: dev.datahub.jdbc.Bridge"),
+        "缺少 Java 错误详情：{error}"
+    );
+    assert_eq!(
+        error,
+        failure(b"/private/example\njava.lang.ClassNotFoundException: dev.datahub.jdbc.Bridge\npassword=fixture\njdbc:example://host/db"),
+        "仅允许返回预定义的启动诊断"
+    );
+    assert_eq!(
+        failure(b""),
+        failure(b"unexpected login failure: fixture\nSELECT example"),
+        "未知错误不得透传原文"
+    );
+}
+
+#[tokio::test]
+#[ignore = "使用内置 Java 运行时检查会话和备份进程的管道"]
+async fn jdbc_streaming_processes_do_not_pipe_stderr() {
+    let svc = service();
+    for class in ["dev.datahub.jdbc.SqlSession", "dev.datahub.jdbc.Backup"] {
+        let mut child = crate::adapters::java(&svc.root, None, class)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        assert!(child.stderr.is_none(), "{class} 不应创建无人读取的错误管道");
+        child.kill().await.unwrap();
+    }
+}
+
 #[tokio::test]
 #[ignore = "使用包内 JDBC 和独立临时驱动目录"]
 async fn driver_cycle() {
     let mut svc = service();
+    svc.root = svc.root.canonicalize().unwrap();
     let temp = env::temp_dir().join(format!("dh-driver-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&temp).unwrap();
     svc.db.0 = temp.join("workspace.sqlite");
@@ -768,6 +858,93 @@ async fn driver_cycle() {
     svc.change_driver("postgres", &id, true).unwrap();
     assert!(!copied.exists() && path.exists());
     assert!(svc.resolve_driver(&p).is_err());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "需要联网访问 Maven 仓库和独立临时驱动目录"]
+async fn driver_download_cycle() {
+    let mut svc = service();
+    let temp = env::temp_dir().join(format!("dh-download-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&temp).unwrap();
+    svc.db.0 = temp.join("workspace.sqlite");
+    svc.db.init().unwrap();
+    assert_eq!(
+        svc.list_drivers("mysql").await.unwrap()["downloadable"],
+        true
+    );
+    assert_eq!(
+        svc.list_drivers("gbase8a").await.unwrap()["downloadable"],
+        false
+    );
+    let svc = &svc;
+    let fetch = |version: &'static str, source: &'static str, cancel: bool| async move {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        if cancel {
+            tx.send(()).unwrap();
+        }
+        crate::driver_download::fetch(svc, "mysql", version, source, &mut rx, None).await
+    };
+    let staged = || {
+        std::fs::read_dir(crate::drivers::staging())
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let pin = "8776e2ebc46072c9a47ea59d98298c4273bd9f16a7b26b5dfa4744535aa26c62";
+    // 已取消的请求在联网前返回。
+    assert_eq!(
+        fetch("9.1.0", "central", true).await.unwrap_err(),
+        "已取消下载"
+    );
+    let first = fetch("9.1.0", "central", false).await.unwrap();
+    assert_eq!(first["file"], "mysql-connector-j-9.1.0.jar");
+    assert_eq!(first["info"]["driverClass"], "com.mysql.cj.jdbc.Driver");
+    assert_eq!(first["info"]["id"], pin);
+    let note = first["info"]["source"].as_str().unwrap();
+    assert!(
+        note.contains("repo.maven.apache.org")
+            && note.contains("com.mysql:mysql-connector-j:9.1.0")
+            && note.ends_with("与内置校验值一致"),
+        "{note}"
+    );
+    assert_eq!(staged(), 1);
+    // 新候选顶替旧候选时清理临时文件；无效的版本、下载源在联网前被拒绝。
+    let second = fetch("9.1.0", "aliyun", false).await.unwrap();
+    assert_eq!(staged(), 1);
+    assert!(second["info"]["source"]
+        .as_str()
+        .unwrap()
+        .contains("maven.aliyun.com"));
+    assert_eq!(
+        fetch("../9.1.0", "central", false).await.unwrap_err(),
+        "驱动版本号无效"
+    );
+    assert_eq!(
+        fetch("9.1.0", "evil", false).await.unwrap_err(),
+        "未知的驱动下载源"
+    );
+    // 仓库里没有的版本在写入前被拒绝。
+    assert!(fetch("0.0.0", "central", false)
+        .await
+        .unwrap_err()
+        .contains("没有这个版本"));
+    assert_eq!(staged(), 1);
+    // 导入后临时文件消失，同一内容再次下载按已导入处理。
+    let token = second["token"].as_str().unwrap().to_owned();
+    assert_eq!(svc.import_driver(&token).await.unwrap(), pin);
+    assert_eq!(staged(), 0);
+    assert_eq!(
+        fetch("9.1.0", "aliyun", false).await.unwrap_err(),
+        "此驱动已导入"
+    );
+    assert_eq!(staged(), 0);
+    assert_eq!(
+        svc.list_drivers("mysql").await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     std::fs::remove_dir_all(temp).unwrap();
 }
 

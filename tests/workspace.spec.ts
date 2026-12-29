@@ -271,7 +271,7 @@ test("金仓默认本机地址，所有数据库连接的用户名和密码都�
     );
   });
   const kinds = dialog.locator(".kinds button");
-  await expect(kinds).toHaveCount(9);
+  await expect(kinds).toHaveCount(10);
   for (const button of await kinds.all()) {
     await button.click();
     const name = (await button.innerText()).trim();
@@ -288,7 +288,7 @@ test("金仓默认本机地址，所有数据库连接的用户名和密码都�
       "type",
       "password",
     );
-    if (["MongoDB", "GBase 8s"].includes(name)) {
+    if (["MongoDB", "GBase 8s", "Oracle"].includes(name)) {
       const extra = await rect(5);
       expect(extra.y, name).toBe(db.y);
       expect(extra.x, name).toBe(pass.x);
@@ -301,7 +301,7 @@ test("金仓默认本机地址，所有数据库连接的用户名和密码都�
     } else {
       const pos = (await driver.boundingBox())!;
       expect(pos.y + pos.height, name).toBeLessThan(user.y);
-      if (name === "GBase 8s") {
+      if (name === "GBase 8s" || name === "Oracle") {
         expect(pos.y, name).toBeGreaterThan(db.y + db.height);
         expect(pos.width, name).toBeGreaterThan(user.width + pass.width);
       } else {
