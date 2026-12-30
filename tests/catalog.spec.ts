@@ -1,5 +1,69 @@
 import { test, expect } from "@playwright/test";
 
+test("Oracle 对象可按名称搜索，区分同名包与包体，只在点击时读取定义", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
+      __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
+        unregisterCallback: () => {},
+        invoke: async (cmd: string, args: any) => {
+          if (cmd === "inventory")
+            return {
+              profiles: [
+                {
+                  id: "ora",
+                  profile: {
+                    kind: "oracle",
+                    name: "测试实例",
+                    env: "local",
+                    database: "orcl",
+                    readOnly: true,
+                  },
+                },
+              ],
+              drivers: ["oracle"],
+            };
+          if (cmd === "execute" && args.action === "catalog")
+            return {
+              objects: ["ORDERS"],
+              views: [],
+              version: "test",
+              oracleObjects: {
+                PACKAGE: ["PKG_DEMO"],
+                "PACKAGE BODY": ["PKG_DEMO"],
+                SEQUENCE: [],
+                INDEX: ["IDX_1"],
+              },
+            };
+          if (cmd === "execute" && args.action === "programs") {
+            const req = JSON.parse(args.text);
+            return { ddl: "CREATE " + req.kind + " " + req.id };
+          }
+          if (cmd === "plugin:event|listen") return 1;
+        },
+      },
+    });
+  });
+  await page.goto("/");
+  await page.getByTitle("测试实例", { exact: true }).click();
+  const branch = (name: string) =>
+    page.locator(".branch").filter({ hasText: name }).first();
+  await expect(branch("索引")).toContainText("1");
+  await branch("序列").click();
+  await expect(page.getByText("暂无可见序列")).toBeVisible();
+  await page.getByLabel("搜索连接或对象").fill("pkg_demo");
+  await expect(branch("索引")).toBeHidden();
+  await branch("包体").click();
+  await page.getByTitle("PKG_DEMO", { exact: true }).click();
+  await expect(page.locator(".program-body")).toHaveText(
+    "CREATE PACKAGE BODY PKG_DEMO",
+  );
+});
+
 test("示例表和视图各有图标，重命名、关闭和恢复标签保留类型", async ({
   page,
 }) => {

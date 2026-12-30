@@ -216,6 +216,15 @@ impl Links {
         &self,
         mut a: Asset,
         secret: String,
+        upstream: Option<Arc<Transport>>,
+    ) -> Result<(Transport, String)> {
+        ssh::resolve(&mut a).await?;
+        self.dial_resolved(a, secret, upstream).await
+    }
+    async fn dial_resolved(
+        &self,
+        a: Asset,
+        secret: String,
         mut upstream: Option<Arc<Transport>>,
     ) -> Result<(Transport, String)> {
         let cfg = a.ssh.clone().ok_or("请选择密码或指定私钥")?;
@@ -225,7 +234,6 @@ impl Links {
         if secret.len() > 1024 || secret.contains('\0') {
             return Err(INVALID.into());
         }
-        ssh::resolve(&mut a).await?;
         let verified = Arc::new(Mutex::new(String::new()));
         let label = a
             .bastion
@@ -499,8 +507,72 @@ pub struct Live {
 pub struct Links {
     sessions: Arc<Mutex<HashMap<String, Arc<Live>>>>,
     passwords: Arc<remembered::Remembered>,
+    // Plink 有自己的主机密钥缓存。内置 SSH 单独核对，只在本次运行内复用。
+    tianyue_pins: Arc<Mutex<HashMap<String, Asset>>>,
 }
 impl Links {
+    fn management_asset(&self, source: &Asset) -> Result<Asset> {
+        source.check()?;
+        if !source.plink || !source.bastion.as_ref().is_some_and(|b| b.is_windows_ssh()) {
+            return Err("请选择天玥 SSH 主机".into());
+        }
+        let mut a = source.clone();
+        a.plink = false;
+        a.ssh = Some(Options {
+            mode: "password".into(),
+            remember: !a.key_ref.is_empty(),
+            ..Default::default()
+        });
+        if let Some(known) = self.tianyue_pins.lock().map_err(|_| LOST)?.get(&a.id) {
+            if same_identity(&a, known) && a.key_ref == known.key_ref {
+                a.ssh.clone_from(&known.ssh);
+            }
+        }
+        a.check()?;
+        Ok(a)
+    }
+    async fn tianyue_login(
+        &self,
+        repo: &Repository,
+        a: &mut Asset,
+        input: String,
+    ) -> Result<Transport> {
+        if !a.plink || !a.key_ref.is_empty() && !input.is_empty() {
+            return Err("天玥登录配置已变化，请刷新后重试".into());
+        }
+        ssh::resolve_terminal(repo, a).await?;
+        // 保留逻辑主机的端口 0，临时端口仅用于本次 TCP 连接。
+        let port = std::mem::take(&mut a.port);
+        let mut host = self.management_asset(a)?;
+        let password = if host.key_ref.is_empty() {
+            input
+        } else {
+            remembered::read(&host.project, host.key_ref.clone())?.to_string()
+        };
+        let client = self.management_dial(&mut host, port, password).await?;
+        *a = host;
+        Ok(client)
+    }
+    async fn management_dial(
+        &self,
+        host: &mut Asset,
+        port: u16,
+        password: String,
+    ) -> Result<Transport> {
+        let mut endpoint = host.clone();
+        endpoint.port = port;
+        let (client, fp) = self.dial_resolved(endpoint, password, None).await?;
+        host.ssh.as_mut().ok_or(INVALID)?.fingerprint = fp;
+        let mut pins = self.tianyue_pins.lock().map_err(|_| LOST)?;
+        if let Some(known) = pins.get(&host.id) {
+            if same_identity(host, known) && host.key_ref == known.key_ref && !reusable(host, known)
+            {
+                return Err(CHANGED.into());
+            }
+        }
+        pins.insert(host.id.clone(), host.clone());
+        Ok(client)
+    }
     pub(super) fn active(&self, id: &str) -> Result<bool> {
         Ok(self
             .sessions
@@ -565,17 +637,33 @@ pub async fn ssh_connect(
     size: [u32; 2],
     secret: String,
     tmux: Option<bool>,
+    management: Option<bool>,
     output: Channel<Event>,
-) -> Result<()> {
+) -> Result<Option<(crate::bastion::Binding, String)>> {
     uuid(&session)?;
     let target = uuid(&id)?;
-    let a = service.db.asset(&id, "ssh")?;
-    if a.ssh.as_ref().is_none_or(|o| o.fingerprint.is_empty()) {
-        return Err("请编辑主机并验证指纹".into());
-    }
-    let result = links.routed(&service.db, &a, secret, true).await;
+    let mut a = service.db.asset(&id, "ssh")?;
+    let result = if management == Some(true) {
+        links.tianyue_login(&service.db, &mut a, secret).await
+    } else {
+        if a.ssh.as_ref().is_none_or(|o| o.fingerprint.is_empty()) {
+            return Err("请编辑主机并验证指纹".into());
+        }
+        links
+            .routed(&service.db, &a, secret, true)
+            .await
+            .map(|(client, _)| client)
+    };
     audit("ssh_connect", target, result.is_ok());
-    let (handle, _) = result?;
+    let handle = result?;
+    let route = if management == Some(true) {
+        Some((
+            a.bastion.clone().ok_or(INVALID)?,
+            a.ssh.as_ref().ok_or(INVALID)?.fingerprint.clone(),
+        ))
+    } else {
+        None
+    };
     terminal(
         links.inner().clone(),
         a,
@@ -590,7 +678,8 @@ pub async fn ssh_connect(
             )
         }),
     )
-    .await
+    .await?;
+    Ok(route)
 }
 pub(super) async fn terminal(
     registry: Links,
@@ -769,6 +858,105 @@ pub(super) mod tests {
         b = a.clone();
         b.ssh.as_mut().unwrap().mode = "key".into();
         assert!(!same_identity(&a, &b));
+    }
+    #[cfg(windows)]
+    fn plink_asset() -> Asset {
+        serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::new_v4().to_string(),"project":uuid::Uuid::new_v4().to_string(),
+            "name":"test","kind":"ssh","env":"dev","user":"tester","host":"127.0.0.1","port":0,
+            "plink":true,"bastion":{"source":"tianyue-win","gateway":"Bastion","asset":"PuTTY",
+                "service":"SSH","servicePort":0,"targetId":"a".repeat(64),"session":"a".repeat(64)}
+        }))
+        .unwrap()
+    }
+    #[cfg(windows)]
+    #[test]
+    fn management_pin_is_scoped_to_verified_identity() {
+        let links = Links::default();
+        let source = plink_asset();
+        let mut host = links.management_asset(&source).unwrap();
+        host.ssh.as_mut().unwrap().fingerprint = "verified".into();
+        links
+            .tianyue_pins
+            .lock()
+            .unwrap()
+            .insert(host.id.clone(), host.clone());
+        assert!(reusable(&links.management_asset(&source).unwrap(), &host));
+        assert!(source.plink && source.ssh.is_none());
+        let mut changed_route = source.clone();
+        let binding = changed_route.bastion.as_mut().unwrap();
+        binding.target_id = "b".repeat(64);
+        for changed in [
+            Asset {
+                user: "other".into(),
+                ..source.clone()
+            },
+            Asset {
+                env: "prod".into(),
+                ..source.clone()
+            },
+            Asset {
+                project: uuid::Uuid::new_v4().to_string(),
+                ..source.clone()
+            },
+            Asset {
+                key_ref: "new".into(),
+                ..source.clone()
+            },
+            changed_route,
+        ] {
+            if let Ok(asset) = links.management_asset(&changed) {
+                assert!(asset.ssh.unwrap().fingerprint.is_empty());
+            }
+        }
+        assert!(links.management_asset(&host).is_err());
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "仅使用隔离 SSH 测试服务"]
+    async fn ssh_fixture_tianyue_tools() {
+        let (server, password, _) = fixture();
+        let source = plink_asset();
+        let links = Links::default();
+        let mut asset = links.management_asset(&source).unwrap();
+        asset.ssh.as_mut().unwrap().fingerprint = server.ssh.unwrap().fingerprint;
+        let client = links
+            .management_dial(&mut asset, server.port, password)
+            .await
+            .unwrap();
+        assert!(reusable(&links.management_asset(&source).unwrap(), &asset));
+        assert_eq!(asset.port, 0);
+        let session = uuid::Uuid::new_v4().to_string();
+        terminal(
+            links.clone(),
+            asset,
+            Arc::new(client),
+            session.clone(),
+            [90, 24],
+            Channel::new(|_| Ok(())),
+            None,
+        )
+        .await
+        .unwrap();
+        let live = links.get(&session).unwrap();
+        let files = super::super::files::open(&live.client).await.unwrap();
+        assert!(files.read_dir("/").await.unwrap().next().is_some());
+        let reply = super::super::tools::execute(&live.client, "printf fixture-ok", 8)
+            .await
+            .unwrap();
+        assert_eq!(reply["output"], "fixture-ok\n");
+        let forwards = super::super::tunnel::manage(&live, "forwardList", "")
+            .await
+            .unwrap();
+        assert_eq!(forwards, serde_json::json!([]));
+        live.input.send(Input::Close).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while links.get(&session).is_ok() {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
     }
     #[tokio::test]
     #[ignore]

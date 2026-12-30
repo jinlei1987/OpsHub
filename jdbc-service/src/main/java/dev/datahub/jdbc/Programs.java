@@ -6,9 +6,60 @@ import java.sql.*;
 import java.util.*;
 
 final class Programs {
+    private static final List<String> ORACLE_KINDS = List.of(
+            "PROCEDURE", "FUNCTION", "PACKAGE", "PACKAGE BODY", "TRIGGER", "SEQUENCE",
+            "INDEX", "SYNONYM", "MATERIALIZED VIEW", "TYPE", "TYPE BODY");
+    private static final String ORACLE_SCOPE =
+            " FROM SYS.ALL_OBJECTS WHERE OWNER = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
+                    + " AND SUBOBJECT_NAME IS NULL AND GENERATED = 'N' AND OBJECT_NAME NOT LIKE 'BIN$%'";
+
+    static Map<String, List<String>> oracleCatalog(Connection db) throws SQLException {
+        var groups = new LinkedHashMap<String, List<String>>();
+        for (String kind : ORACLE_KINDS) groups.put(kind, new ArrayList<>());
+        String sql = "SELECT OBJECT_TYPE, OBJECT_NAME FROM (SELECT OBJECT_TYPE, OBJECT_NAME,"
+                + " ROW_NUMBER() OVER (PARTITION BY OBJECT_TYPE ORDER BY OBJECT_NAME) rn"
+                + ORACLE_SCOPE + " AND OBJECT_TYPE IN ('" + String.join("','", ORACLE_KINDS)
+                + "')) WHERE rn <= 5001 ORDER BY OBJECT_TYPE, rn";
+        try (var stmt = db.createStatement()) {
+            stmt.setQueryTimeout(6);
+            stmt.setFetchSize(200);
+            try (var rs = stmt.executeQuery(sql)) {
+                while (rs.next()) groups.get(rs.getString(1)).add(rs.getString(2));
+            }
+        }
+        return groups;
+    }
+
+    private static Map<String, Object> oracleDefinition(Connection db, String kind, String id)
+            throws SQLException {
+        require(ORACLE_KINDS.contains(kind) && !id.isEmpty() && id.length() <= 128, "无效 Oracle 对象");
+        String type = switch (kind) {
+            case "PACKAGE", "TYPE" -> kind + "_SPEC";
+            default -> kind.replace(' ', '_');
+        };
+        try (var ps = db.prepareStatement("SELECT SYS.DBMS_METADATA.GET_DDL(?, OBJECT_NAME, OWNER)"
+                + ORACLE_SCOPE + " AND OBJECT_TYPE = ? AND OBJECT_NAME = ?")) {
+            ps.setQueryTimeout(8);
+            ps.setString(1, type);
+            ps.setString(2, kind);
+            ps.setString(3, id);
+            try (var rs = ps.executeQuery()) {
+                require(rs.next(), "对象已变化或不可见");
+                var ddl = rs.getClob(1);
+                require(ddl != null && ddl.length() <= 500000, "没有查看权限或定义过长");
+                return definition(ddl.getSubString(1, (int) ddl.length()));
+            }
+        } catch (SQLException ex) {
+            if (Set.of(1031, 31603, 31604, 942).contains(ex.getErrorCode()))
+                throw new IllegalArgumentException("对象已变化，或当前账户无权查看 Oracle 定义");
+            throw ex;
+        }
+    }
+
     static Map<String,Object> read(Connection db, Target target, JsonNode req) throws SQLException {
-        db.setReadOnly(true);
         String kind=req.path("kind").asText(), id=req.path("id").asText();
+        if (target.kind().equals("oracle")) return oracleDefinition(db, kind, id);
+        db.setReadOnly(true);
         require(Set.of("PROCEDURE","FUNCTION","TRIGGER").contains(kind),"无效对象类型");
         boolean mysql=target.kind().equals("mysql"), trigger=kind.equals("TRIGGER");
         String schema=mysql?target.database():target.schema().isEmpty()?"public":target.schema();
@@ -37,12 +88,15 @@ final class Programs {
             stmt.setQueryTimeout(8);
             try(var rs=stmt.executeQuery(query)){
                 require(rs.next(),"无法读取定义");
-                String ddl=rs.getString(mysql?3:1);
-                require(ddl!=null && ddl.length()<=500000,"没有查看权限或定义过长");
-                require(!ddl.matches("(?is).*(password|passwd|token|secret|private.key|api.key|credential|密码|密钥).*"),"定义可能包含凭据，已停止展示");
-                return Map.of("ddl",ddl);
+                return definition(rs.getString(mysql?3:1));
             }
         }
+    }
+    private static Map<String, Object> definition(String ddl) {
+        require(ddl != null && !ddl.isBlank() && ddl.length() <= 500000, "没有查看权限或定义过长");
+        require(!ddl.matches("(?is).*(password|passwd|token|secret|private.key|api.key|credential|密码|密钥).*"),
+                "定义可能包含凭据，已停止展示");
+        return Map.of("ddl", ddl);
     }
     private static String quote(String name){ return "`"+name.replace("`","``")+"`"; }
 }

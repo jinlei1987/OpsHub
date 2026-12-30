@@ -16,7 +16,7 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Remembered(Mutex<HashMap<String, Arc<Entry>>>);
 
-fn read(project: &str, key: String) -> Result<Zeroizing<String>> {
+pub(super) fn read(project: &str, key: String) -> Result<Zeroizing<String>> {
     let bytes = project_keys::get(project, STORE, &key)
         .map_err(|_| "项目凭据不可用，请编辑主机并重新输入")?;
     String::from_utf8(bytes)

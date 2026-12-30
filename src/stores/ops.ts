@@ -51,6 +51,7 @@ interface ResourceTab {
   dockerShell?: DockerShell;
   ordinal: number;
   tmux?: boolean;
+  managementTool?: string;
   autoConnect: boolean;
   paneHosts?: string[];
   layout?: "columns" | "rows" | "grid";
@@ -199,10 +200,10 @@ export const useOps = defineStore("ops", () => {
       )
     );
   }
-  function addTab(a: Asset, autoConnect: boolean, tmux = false) {
+  function addTab(a: Asset, autoConnect: boolean, tmux = false, managementTool?: string) {
     const key = a.kind === "ssh" ? crypto.randomUUID() : a.id;
     const ordinal = nextOrdinal(a.id);
-    opened.value.push({ key, assetId: a.id, ordinal, autoConnect, tmux });
+    opened.value.push({ key, assetId: a.id, ordinal, autoConnect, tmux, managementTool });
     activate(key);
     return key;
   }
@@ -431,6 +432,7 @@ export const useOps = defineStore("ops", () => {
     open,
     activate,
     openTmux: (asset: Asset) => addTab(asset, true, true),
+    openManagement: (asset: Asset, tool: string) => addTab(asset, true, false, tool),
     openTerminal,
     dockerFor,
     syncPanes,

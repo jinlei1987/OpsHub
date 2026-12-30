@@ -64,11 +64,10 @@ impl Service {
                     | "grants"
                     | "relations"
                     | "import_check"
-                    | "programs"
                     | "estimate"
                     | "script"
             ) && !matches!(p.kind.as_str(), "postgres" | "mysql"))
-            || (action == "metadata"
+            || (matches!(action, "metadata" | "programs")
                 && !matches!(p.kind.as_str(), "mysql" | "postgres" | "oracle"))
             || (action == "describe"
                 && (!matches!(p.kind.as_str(), "mysql" | "postgres")

@@ -29,6 +29,8 @@ public final class Bridge {
                         default -> "数据库请求失败，请检查连接参数、驱动或 SQL";
                     };
             if (state.equals("08007")) reason = "提交状态未知，请核对目标表，勿直接重试";
+            if (ex.getErrorCode() == 17056 && state.equals("99999"))
+                reason = "Oracle 字符集不受支持，请检查应用是否包含匹配驱动版本的 orai18n.jar";
             response = Map.of("error", reason + " [" + state + "/" + ex.getErrorCode() + "]");
         } catch (IllegalArgumentException ex) {
             response = Map.of("error", Objects.toString(ex.getMessage(), "参数错误"));

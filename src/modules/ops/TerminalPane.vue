@@ -33,6 +33,7 @@ const props = defineProps<{
   tabKey: string;
   visible: boolean;
   resumeTmux?: boolean;
+  managementTool?: string;
   autoConnect: boolean;
   number: number;
   active: boolean;
@@ -42,7 +43,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   focus: [];
   remove: [];
-  connected: [string];
+  connected: [string, string?, string?];
   cwd: [string];
   host: [string];
   started: [];
@@ -88,6 +89,8 @@ function hide() {
   term?.focus();
 }
 let managedInput = false;
+let requestedTool = "";
+const management = ref(false);
 function send(text: string) {
   if (!id.value) return;
   const session = id.value;
@@ -180,9 +183,9 @@ function context(e: MouseEvent) {
     { label: "清屏", run: () => term?.clear() },
   ]);
 }
-function close(session: string) {
+function close(session: string, managed = managedInput) {
   void (
-    managedInput
+    managed
       ? api("ssh_interact", { session, close: true })
       : api("ssh_close", { session })
   ).catch(() => {});
@@ -262,13 +265,26 @@ function disconnect() {
   close(session);
 }
 const tmux = ref(!!props.resumeTmux);
-function connect() {
+function manage(tool: string) {
+  if (!props.asset.plink || props.docker || disposed || entry.value) return;
+  if (waiting.value || (id.value && (!ready.value || managedInput))) {
+    message.info("正在连接，请等待完成或先取消连接");
+    return;
+  }
+  if (id.value) {
+    // 保留正在运行的 Plink，新的管理终端独立处理输入、分屏和断开。
+    hub.openManagement(props.asset, tool);
+  } else connect(tool);
+}
+function connect(tool = "") {
   if (id.value || disposed || waiting.value || entry.value) return;
+  requestedTool = tool;
+  management.value = !!tool && !!props.asset.plink && !props.docker;
   if (
     !props.docker &&
-    props.asset.ssh &&
     !props.asset.hasKey &&
-    (!props.asset.ssh.remember || props.asset.ssh.mode === "password")
+    (management.value || (props.asset.ssh &&
+    (!props.asset.ssh.remember || props.asset.ssh.mode === "password")))
   ) {
     entry.value = true;
     return;
@@ -288,7 +304,9 @@ async function start(automatic = false) {
   } else term.writeln("\r\n[重新建立会话，不重放命令]");
   id.value = session;
   // 一个终端的输入、缩放和关闭必须始终使用建立该会话时的传输通道。
-  managedInput = !!auth;
+  const useManagement = management.value;
+  managedInput = !!auth || useManagement;
+  let managementPin = "";
   hub.live.push(props.tabKey);
   state.value = "正在连接";
   try {
@@ -315,21 +333,35 @@ async function start(automatic = false) {
         output,
         events,
       });
-    } else if (auth) {
+    } else if (managedInput) {
       const output = new Channel<{ data: number[] } | { end: boolean }>();
+      let binding: Binding | undefined;
       output.onmessage = (event) => {
         if (session !== id.value) return;
         if ("data" in event) term?.write(new Uint8Array(event.data));
-        else finish(session, event.end);
+        else {
+          finish(session, event.end);
+          if (event.end && binding) waitForXshell(binding, binding.session);
+        }
       };
-      await api("ssh_connect", {
+      const route = await api<[Binding, string] | null>("ssh_connect", {
         id: props.asset.id,
         session,
         secret: password,
+        management: useManagement || undefined,
         tmux: tmux.value,
         size: initial,
         output,
       });
+      if (useManagement && session === id.value) {
+        if (!route?.[1]) {
+          close(session);
+          throw Error("天玥管理连接未返回主机指纹");
+        }
+        [binding, managementPin] = route;
+        const saved = hub.state.assets.find((a) => a.id === props.asset.id);
+        if (saved) saved.bastion = binding;
+      }
     } else {
       const output = new Channel<number[]>();
       let tail = "";
@@ -368,24 +400,25 @@ async function start(automatic = false) {
       if (ended) onEnd();
     }
     if (session !== id.value) {
-      close(session);
+      close(session, !!auth || useManagement);
       return;
     }
     ready.value = true;
     // 登录、指纹确认期间窗口可能已经变形，补发最新的尺寸。
     if (term.cols !== initial[0] || term.rows !== initial[1])
       sendSize(term.cols, term.rows);
-    state.value = auth ? "已连接" : props.asset.plink
+    state.value = useManagement ? "天玥 · 管理已连接" : auth ? "已连接" : props.asset.plink
       ? props.asset.hasKey ? "Plink · 自动登录" : "Plink · 手动登录"
       : "交互会话";
-    if (auth && !props.docker) {
+    if (managedInput && !props.docker) {
       hub.shells.push({
         tabKey: props.tabKey,
         session,
         assetId: props.asset.id,
         number: props.number,
       });
-      emit("connected", session);
+      emit("connected", session, managementPin, requestedTool);
+      requestedTool = "";
     }
     stable = setTimeout(() => {
       tries = 0;
@@ -393,6 +426,7 @@ async function start(automatic = false) {
   } catch (e) {
     if (session !== id.value) return;
     term.writeln(String(e));
+    if (useManagement) term.writeln("[天玥管理连接未建立。请确认原客户端在线且允许独立 SSH 登录，或重新打开同一目标的映射。]");
     finish(session, automatic && /网络超时|无法连接 SSH 主机/.test(String(e)));
     if (!automatic && props.asset.bastion && /未识别到天玥 SSH 会话|堡垒机转发已失效/.test(String(e)))
       waitForXshell(props.asset.bastion, "");
@@ -439,7 +473,7 @@ function scheduleFit() {
 function tryAutoConnect() {
   if (!props.autoConnect || !term || disposed) return;
   emit("started");
-  connect();
+  connect(props.managementTool);
 }
 watch(() => props.autoConnect, tryAutoConnect, { flush: "post" });
 watch(
@@ -535,7 +569,7 @@ onBeforeUnmount(() => {
   term?.dispose();
   term = undefined;
 });
-defineExpose({ changeDirectory, find, connect, disconnect });
+defineExpose({ changeDirectory, find, connect, disconnect, manage });
 </script>
 <template>
   <section
@@ -564,12 +598,12 @@ defineExpose({ changeDirectory, find, connect, disconnect });
           class="op-loader"
           aria-hidden="true"
         />
-        <i v-else-if="ready && !asset.plink" class="connected-dot" />
+        <i v-else-if="ready && (!asset.plink || management)" class="connected-dot" />
         <span>{{ state }}</span>
       </small>
       <span v-if="!split" class="spacer" />
       <SessionTools
-        v-if="id && ready && asset.ssh && !docker"
+        v-if="id && ready && (asset.ssh || management) && !docker"
         :key="id"
         ref="tools"
         :asset="asset"
@@ -619,7 +653,7 @@ defineExpose({ changeDirectory, find, connect, disconnect });
     <ContextMenu ref="menu" />
     <a-modal
       v-model:open="entry"
-      title="连接 SSH"
+      :title="management ? '天玥管理连接 · ' + mask(asset.name) : '连接 SSH'"
       ok-text="连接"
       @ok="start()"
       @cancel="secret = ''"

@@ -81,6 +81,17 @@ const current = computed(() =>
 const focused = computed(() => hostsById.value.get(current.value.host));
 const visible = computed(() => hub.page === props.tabKey);
 const session = computed(() => current.value.session);
+const managementPins = ref<Record<number, string>>({});
+function selectTool(key: string) {
+  if (session.value) tool.value = tool.value === key ? "" : key;
+  else if (focused.value?.plink) targets.get(active.value)?.manage(key);
+}
+function connected(pane: {number: number; session: string}, id: string, pin?: string, requested?: string) {
+  pane.session = id;
+  delete directories.value[pane.number];
+  if (pin) managementPins.value[pane.number] = pin;
+  if (id && requested && active.value === pane.number && visible.value) tool.value = requested;
+}
 const syncOptions = computed(() =>
   panes.value.flatMap((p) => {
     const a = hostsById.value.get(p.host);
@@ -111,7 +122,8 @@ const owner = computed(() =>
     current.value.host,
     focused.value?.env,
     focused.value?.project,
-    focused.value?.ssh?.fingerprint,
+    focused.value?.ssh?.fingerprint || managementPins.value[current.value.number],
+    focused.value?.bastion?.targetId,
     focused.value?.user,
     focused.value?.host,
     focused.value?.port,
@@ -381,6 +393,7 @@ const tools = [
           pane.number === 1 && savedTab?.tmux && pane.host === asset.id
         "
         :tab-key="tabKey"
+        :management-tool="pane.number === 1 ? savedTab?.managementTool : undefined"
         :auto-connect="
           autoConnect && pane.number === 1 && pane.host === asset.id
         "
@@ -395,10 +408,7 @@ const tools = [
         "
         @focus="active = pane.number"
         @remove="remove(pane.number)"
-        @connected="
-          pane.session = $event;
-          delete directories[pane.number];
-        "
+        @connected="(id, pin, requested) => connected(pane, id, pin, requested)"
         @cwd="directories[pane.number] = $event"
         @started="emit('started')"
       />
@@ -411,10 +421,10 @@ const tools = [
     <button
       v-for="[key, title, icon] in tools"
       :key="key"
-      :disabled="!session"
-      :title="session ? title : '请使用密码或指定私钥连接'"
+      :disabled="!session && !focused?.plink"
+      :title="session ? title : focused?.plink ? '建立天玥管理连接并打开' + title : '请使用密码或指定私钥连接'"
       :class="{ chosen: tool === key }"
-      @click="tool = tool === key ? '' : key"
+      @click="selectTool(key)"
     >
       <component :is="icon" />{{ title
       }}<span v-if="key === 'transfers' && pending" class="job-count">{{
@@ -423,7 +433,7 @@ const tools = [
     </button>
     <span class="spacer" /><small>{{
       focused?.plink
-        ? "Plink · 仅交互终端"
+        ? session ? "天玥 · 管理连接" : "点击工具建立天玥管理连接"
         : !focused?.ssh
         ? "系统 OpenSSH · 文件和监控请切换到密码或指定私钥"
         : "终端命令直接执行，无法撤销"

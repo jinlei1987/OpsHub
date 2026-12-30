@@ -27,6 +27,8 @@ const checksums = {
     "452dcfd2cf381390090b7e14479d294d134320c55c3b744405c2270827a83c03",
   postgresql:
     "9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881",
+  orai18n:
+    "684a2e3469cdfdf96275ebe0d548b5366d8ec511de1ba36b13920d7afe0b084b",
 };
 const repo = process.env.MAVEN_REPO || join(homedir(), ".m2/repository");
 const run = (cmd, args) => execFileSync(cmd, args, { stdio: "inherit" });
@@ -52,7 +54,7 @@ function artifact(group, name, version, folder) {
     ]);
   }
   if (
-    publicBuild &&
+    (publicBuild || name === "orai18n") &&
     createHash("sha256").update(readFileSync(jar)).digest("hex") !==
       checksums[name]
   )
@@ -66,6 +68,9 @@ for (const name of ["jackson-annotations", "jackson-core", "jackson-databind"])
 if (!publicBuild)
   artifact("com.mysql", "mysql-connector-j", "9.1.0", "drivers/mysql");
 artifact("org.postgresql", "postgresql", "42.7.15", "drivers/postgres");
+// Oracle 字符集扩展放到 Java 类路径，驱动目录仍只含单个 JDBC JAR。
+if (!publicBuild && process.env.ORACLE_JDBC_JAR && existsSync(process.env.ORACLE_JDBC_JAR))
+  artifact("com.oracle.database.nls", "orai18n", "23.26.4.0.0", "lib");
 if (!publicBuild)
   for (const [kind, location] of Object.entries({
     oracle: "",

@@ -78,6 +78,17 @@ test.beforeEach(async ({ page }) => {
             (window as any).plinkOutput = args.output;
             return (window as any).xshellRoutes?.[0].binding ?? null;
           }
+          if (cmd === "ssh_connect" && args.management) {
+            const w = window as any;
+            calls.push({ command: cmd, id: args.id, session: args.session, empty: args.secret === "" });
+            if (w.rejectManagement) throw "主机验证已取消或握手失败";
+            w.managedOutput = args.output;
+            return [w.xshellRoutes[0].binding, "SHA256:test"];
+          }
+          if (cmd === "ssh_host") {
+            calls.push({ command: cmd, session: args.session, action: args.action });
+            return { output: "fixture.service loaded active running\n", truncated: false };
+          }
           if (cmd === "plugin:event|listen") return 1;
         },
       },
@@ -257,7 +268,7 @@ test("复制在线天玥主机另选服务后仅提交原主机 ID，使用副�
   expect(calls[3]).toEqual({ command: "ssh_open", id: "s1" });
   expect(await page.evaluate(() => [(window as any).copyFrom, (window as any).emptyInput])).toEqual(["s", true]);
 });
-test("天玥掉线只等待同一主机的新映射，不向旧端口重复登录", async ({ page }) => {
+async function openSavedXshell(page: Page) {
   await page.evaluate(() => {
     (window as any).xshellRoutes = [{
       localPort: 51111,
@@ -279,6 +290,38 @@ test("天玥掉线只等待同一主机的新映射，不向旧端口重复登�
   await modal.getByText("保存并打开终端").click();
   const status = page.locator(".session-state:visible");
   await expect(status).toContainText("Plink · 自动登录");
+  return status;
+}
+test("天玥管理工具独立于原 Plink 标签并复用同一条管理连接", async ({page}) => {
+  const status = await openSavedXshell(page);
+  const bar = page.locator(".ssh-tools:visible");
+  await bar.getByText("服务与端口").click();
+  await expect(status).toContainText("天玥 · 管理已连接");
+  await expect(page.getByText("fixture.service", {exact: true})).toBeVisible();
+  await expect(bar.locator("button:enabled")).toHaveCount(9);
+  await page.getByText("监听端口", {exact:true}).click();
+  const calls = await page.evaluate(() => (window as any).calls);
+  const connects = calls.filter((c:any) => c.command === "ssh_connect");
+  expect(connects).toHaveLength(1);
+  expect(connects[0]).toMatchObject({id:"s",empty:true});
+  expect(calls.filter((c:any)=>c.command==="ssh_host")).toEqual(["services","ports"].map(action=>({
+    action,command:"ssh_host",session:connects[0].session,
+  })));
+  await page.evaluate(() => (window as any).managedOutput.onmessage({end:false}));
+  await expect(status).toContainText("已断开");
+  await expect(page.locator(".ssh-tray:visible")).toHaveCount(0);
+  await expect(page.locator(".session-state").filter({hasText:"Plink · 自动登录"})).toHaveCount(1);
+});
+test("天玥管理验证被取消时不调用工具或自动重试", async ({page}) => {
+  const status = await openSavedXshell(page);
+  await page.evaluate(()=>{(window as any).rejectManagement=true});
+  await page.locator(".ssh-tools:visible").getByText("服务与端口").click();
+  await expect(status).toContainText("已断开");
+  await expect(page.locator(".ssh-tray:visible")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).calls.slice(1).map((x:any)=>x.command))).toEqual(["ssh_open","ssh_connect"]);
+});
+test("天玥掉线只等待同一主机的新映射，不向旧端口重复登录", async ({ page }) => {
+  const status = await openSavedXshell(page);
   const fail = () => page.evaluate(() => {
     const output = (window as any).plinkOutput;
     output.onmessage(Array.from(new TextEncoder().encode("FATAL ERROR: Network error: Connection reset")));

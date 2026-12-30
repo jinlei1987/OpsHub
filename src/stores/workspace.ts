@@ -115,6 +115,8 @@ interface Catalog {
   truncated?: boolean;
   views?: string[];
   otherObjects?: string[];
+  oracleObjects?: Record<string, string[]>;
+  oracleObjectsUnavailable?: boolean;
   paging?: boolean;
   version: string;
 }

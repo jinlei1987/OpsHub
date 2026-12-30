@@ -90,6 +90,14 @@ final class Queries {
             throw new IllegalArgumentException("无法确定 Oracle 当前模式");
         String database = Objects.toString(conn.getCatalog(), "");
         var result = new HashMap<String, Object>();
+        if (oracle) {
+            try {
+                result.put("oracleObjects", Programs.oracleCatalog(conn));
+            } catch (SQLException unavailable) {
+                // 字典权限或超时不影响原有表和视图浏览。
+                result.put("oracleObjectsUnavailable", true);
+            }
+        }
         if (mysql || postgres) {
             result.put("database", database);
             result.put(

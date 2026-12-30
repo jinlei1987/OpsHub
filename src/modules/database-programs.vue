@@ -1,28 +1,62 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { ChevronDown, ChevronRight, Folder, FileCode2 } from "lucide-vue-next";
 import { Modal as AModal, message } from "ant-design-vue";
 import { api } from "../api/client";
 import { mask } from "../api/privacy";
 import { copyText } from "../api/clipboard";
-const props = defineProps<{ id: string; search: string }>();
+const props = defineProps<{
+  id: string;
+  search: string;
+  oracleObjects?: Record<string, string[]>;
+}>();
+const labels: Record<string, string> = {
+  PROCEDURE: "存储过程",
+  FUNCTION: "函数",
+  PACKAGE: "包",
+  "PACKAGE BODY": "包体",
+  TRIGGER: "触发器",
+  SEQUENCE: "序列",
+  INDEX: "索引",
+  SYNONYM: "同义词",
+  "MATERIALIZED VIEW": "物化视图",
+  TYPE: "类型",
+  "TYPE BODY": "类型体",
+};
 const branches = ref(
-  ["存储过程", "函数", "触发器"].map((label, i) => ({
-    label,
-    kind: ["PROCEDURE", "FUNCTION", "TRIGGER"][i],
+  (props.oracleObjects
+    ? Object.keys(labels).filter((kind) => props.oracleObjects?.[kind])
+    : ["PROCEDURE", "FUNCTION", "TRIGGER"]
+  ).map((kind) => ({
+    label: labels[kind] ?? kind,
+    kind,
     open: false,
     busy: false,
     more: false,
     rows: [] as string[][],
   })),
 );
+const visible = computed(() => {
+  const term = props.search.trim().toLowerCase();
+  return branches.value.flatMap((b) => {
+    const names = props.oracleObjects?.[b.kind];
+    const rows = names
+      ? names
+          .slice(0, 5000)
+          .filter((name) => name.toLowerCase().includes(term))
+          .map((name) => [name, name])
+      : b.rows.filter((row) => row[1].toLowerCase().includes(term));
+    if (names && term && !rows.length) return [];
+    return [{ b, rows, more: names ? names.length > 5000 : b.more }];
+  });
+});
 const ddl = ref(""),
   title = ref(""),
   masked = ref(false);
 async function read(b: (typeof branches.value)[number], row?: string[]) {
   if (b.busy) return;
-  if (!row && b.open) {
-    b.open = false;
+  if (!row && (props.oracleObjects || b.open)) {
+    b.open = !b.open;
     return;
   }
   b.busy = true;
@@ -53,7 +87,7 @@ async function read(b: (typeof branches.value)[number], row?: string[]) {
 }
 </script>
 <template>
-  <template v-for="b in branches" :key="b.kind">
+  <template v-for="{ b, rows, more } in visible" :key="b.kind">
     <button
       class="branch"
       :aria-expanded="b.open"
@@ -64,21 +98,25 @@ async function read(b: (typeof branches.value)[number], row?: string[]) {
         class="arrow"
         :is="b.open ? ChevronDown : ChevronRight"
       /><Folder />{{ b.label
-      }}<small>{{ b.busy ? "读取中…" : b.open ? b.rows.length : "" }}</small>
+      }}<small>{{
+        b.busy
+          ? "读取中…"
+          : oracleObjects || b.open
+            ? rows.length + (more ? "+" : "")
+            : ""
+      }}</small>
     </button>
     <div v-if="b.open" class="objects">
       <button
-        v-for="row in b.rows.filter((r) =>
-          r[1].toLowerCase().includes(search.trim().toLowerCase()),
-        )"
+        v-for="row in rows"
         :key="row[0]"
         :title="mask(row[1])"
         @click="read(b, row)"
       >
         <FileCode2 /><span>{{ mask(row[1]) }}</span>
       </button>
-      <p v-if="!b.rows.length">暂无可见{{ b.label }}</p>
-      <p v-if="b.more">仅显示前 5000 项</p>
+      <p v-if="!rows.length">暂无可见{{ b.label }}</p>
+      <p v-if="more">仅显示前 5000 项</p>
     </div></template
   >
   <a-modal

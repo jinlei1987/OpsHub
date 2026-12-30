@@ -166,6 +166,19 @@ fn size(cols: u16, rows: u16) -> PtySize {
     }
 }
 const OFFLINE: &str = "终端已断开";
+pub(super) async fn resolve_terminal(
+    repo: &crate::repository::Repository,
+    a: &mut Asset,
+) -> Result<()> {
+    #[cfg(windows)]
+    if a.plink && !a.key_ref.is_empty() {
+        return plink::resolve_saved(repo, a).await;
+    }
+    #[cfg(not(windows))]
+    let _ = repo;
+    resolve(a).await
+}
+
 #[tauri::command]
 pub async fn ssh_open(
     service: State<'_, Service>,
@@ -179,14 +192,7 @@ pub async fn ssh_open(
     let mut a = service.db.asset(&id, "ssh")?;
     let target = uuid(&id)?;
     uuid(&session)?;
-    #[cfg(windows)]
-    if a.plink && !a.key_ref.is_empty() {
-        plink::resolve_saved(&service.db, &mut a).await?;
-    } else {
-        resolve(&mut a).await?;
-    }
-    #[cfg(not(windows))]
-    resolve(&mut a).await?;
+    resolve_terminal(&service.db, &mut a).await?;
     let cmd = interactive_command(&a)?;
     #[cfg(windows)]
     let (cmd, login) = if a.plink && !a.key_ref.is_empty() {

@@ -579,9 +579,15 @@ const tree = computed(
                   const name =
                     conn.profile.schema || ws.catalogs[db.id]?.schema || "";
                   const branches = branchesFor(conn);
-                  return { conn, name, branches, key: "schema:" + conn.id };
+                  const catalog = ws.catalogs[conn.id];
+                  const programs = catalog?.oracleObjects;
+                  const filter = dbMatch || matches(name) ? "" : search.value.trim();
+                  return { conn, name, branches, programs, filter, key: "schema:" + conn.id };
                 })
-                .filter((s) => dbMatch || matches(s.name) || s.branches.length);
+                .filter((s) =>
+                  !s.filter || s.branches.length ||
+                  Object.values(s.programs ?? {}).some((names) => names.some((name, i) => i < 5000 && matches(name))),
+                );
               return {
                 db,
                 dbLevel,
@@ -1375,14 +1381,18 @@ defineExpose({ newConnection });
                               </template>
                               <DatabasePrograms
                                 v-if="
-                                  ['mysql', 'postgres'].includes(
+                                  entry.programs || ['mysql', 'postgres'].includes(
                                     entry.conn.profile.kind,
                                   )
                                 "
                                 :key="entry.conn.id"
                                 :id="entry.conn.id"
-                                :search="search"
+                                :search="entry.filter"
+                                :oracle-objects="entry.programs"
                               />
+                              <p v-if="ws.catalogs[entry.conn.id].oracleObjectsUnavailable">
+                                其他 Oracle 对象读取失败，请检查字典权限或刷新重试
+                              </p>
                               <p v-if="ws.catalogs[entry.conn.id].truncated">
                                 目录达上限，已列前 2 万项
                               </p>
